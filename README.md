@@ -60,4 +60,4 @@ A: 目前 v1.0 版本主要针对 Windows 环境（Windows 10 / 11）编译发�
 
 ☕ 赞助与支持
 如果“水果票据”帮你节省了宝贵的时间，或者你单纯喜欢这个无广告、纯本地的良心小工具，欢迎请开发者喝杯咖啡 ☕！你的每一份支持，都是持续更新、适配更多场景（如接入更强大的表格识别、Mac 版本等）的最大动力。
-![IMG_8976.jpeg](https://raw.gitcode.com/user-images/assets/11515233/0db10e1a-632a-4074-b1d8-1d9d573ec29c/IMG_8976.jpeg 'IMG_8976.jpeg')![IMG_8975.jpeg](https://raw.gitcode.com/user-images/assets/11515233/f03efb3f-79e4-4355-88df-7fa551b335a0/IMG_8975.jpeg 'IMG_8975.jpeg')
+<div align="center"> <img src="https://raw.gitcode.com/user-images/assets/11515233/0db10e1a-632a-4074-b1d8-1d9d573ec29c/IMG_8976.jpeg" width="220" alt="微信赞赏码" style="margin-right: 30px; border-radius: 8px;"/> <img src="https://raw.gitcode.com/user-images/assets/11515233/f03efb3f-79e4-4355-88df-7fa551b335a0/IMG_8975.jpeg" width="220" alt="支付宝赞赏码" style="border-radius: 8px;"/> </div>
