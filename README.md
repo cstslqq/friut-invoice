@@ -1,8 +1,21 @@
 🍎 水果票据 (Fruit Invoice)
 纯本地离线 OCR · 智能结构化提取 · 无缝粘贴神器
+
 保护您的数据隐私，像切水果一样轻松处理发票、名片与表格。
 
 水果票据 是一款无需联网、完全在本地运行的轻量级文字识别提取工具。只需截图或拖入图片，即可利用本地 AI 引擎极速提取文字，并自动结构化为发票字段、名片信息或 CSV 表格，一键复制直接粘贴至 Excel、飞书或 Notion。
+
+📥 下载地址
+GitCode（含安装包，推荐）：https://gitcode.com/cstslqq/friut-invoice
+
+GitHub（无安装包，需自行编译打包）：https://github.com/cstslqq/friut-invoice
+
+说明：GitHub 仓库不提供安装包下载，需自行编译打包；图省力可直接到 GitCode 下载现成安装包。
+
+🔗 访问地址
+https://gitcode.com/cstslqq/friut-invoice
+
+https://github.com/cstslqq/friut-invoice
 
 ✨ 核心功能
 🔒 绝对离线，杜绝泄密：内置轻量级 AI 引擎，断网状态下完美运行，数据 100% 留在您的电脑中，不传云端。
@@ -40,7 +53,7 @@
 本软件为纯本地工具。安装完成后，您可以尝试拔掉网线或关闭 Wi-Fi 后再进行识别，软件依然能完美工作。它不会偷偷收集您的任何图片、文字或个人信息。
 
 🚀 快速开始
-下载安装：双击运行 FruitInvoice_Setup_v1.0.0.exe，根据提示完成安装。
+下载安装：前往 GitCode 下载页 获取安装包，双击运行 FruitInvoice_Setup_v1.0.0.exe，根据提示完成安装。（GitHub 仓库需自行编译打包）
 
 唤起软件：双击桌面的“水果票据”快捷方式。
 
@@ -60,4 +73,5 @@ A: 目前 v1.0 版本主要针对 Windows 环境（Windows 10 / 11）编译发�
 
 ☕ 赞助与支持
 如果“水果票据”帮你节省了宝贵的时间，或者你单纯喜欢这个无广告、纯本地的良心小工具，欢迎请开发者喝杯咖啡 ☕！你的每一份支持，都是持续更新、适配更多场景（如接入更强大的表格识别、Mac 版本等）的最大动力。
+
 <div align="center"> <img src="https://raw.gitcode.com/user-images/assets/11515233/0db10e1a-632a-4074-b1d8-1d9d573ec29c/IMG_8976.jpeg" width="220" alt="微信赞赏码" style="margin-right: 30px; border-radius: 8px;"/> <img src="https://raw.gitcode.com/user-images/assets/11515233/f03efb3f-79e4-4355-88df-7fa551b335a0/IMG_8975.jpeg" width="220" alt="支付宝赞赏码" style="border-radius: 8px;"/> </div>
