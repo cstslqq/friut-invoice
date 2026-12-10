@@ -1,235 +1,444 @@
 import sys
+import os
+import ctypes
+from ctypes import wintypes
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread
-from PySide6.QtGui import QPixmap, QAction, QKeySequence, QGuiApplication
+from PySide6.QtCore import Qt, QThread, QAbstractNativeEventFilter
+from PySide6.QtGui import QPixmap, QAction, QKeySequence, QGuiApplication, QIcon
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QTableWidget, QTableWidgetItem,
-    QComboBox, QTextEdit, QFileDialog, QMessageBox, QAbstractItemView
+    QComboBox, QTextEdit, QFileDialog, QMessageBox, QAbstractItemView,
+    QListWidget, QListWidgetItem, QSplitter, QSystemTrayIcon, QMenu,
+    QSplashScreen, QProgressBar
 )
 
 from ocr_worker import OCRWorker
 from structurer import structure_text
 from formats import to_markdown, to_csv
 
+BATCH_HEADERS = ["文件名", "发票号码", "开票日期", "金额", "税号", "其他字段"]
+
+# 全局快捷键注册 (Windows)
+WM_HOTKEY = 0x0312
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+VK_O = 0x4F
+
+class HotkeyFilter(QAbstractNativeEventFilter):
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+
+    def nativeEventFilter(self, eventType, message):
+        if sys.platform == 'win32' and (eventType == b"windows_generic_MSG" or eventType == b"windows_dispatcher_MSG"):
+            msg = ctypes.cast(int(message), ctypes.POINTER(wintypes.MSG)).contents
+            if msg.message == WM_HOTKEY and msg.wParam == 1:
+                self.callback()
+                return True, 0
+        return False, 0
+
 
 class DropArea(QLabel):
-    def __init__(self, on_image):
-        super().__init__("拖入图片，或按 Ctrl+V 粘贴截图")
+    def __init__(self, on_images):
+        super().__init__("拖入一张或多张图片，或点击此处选择文件\n(支持批量发票)")
         self.setAlignment(Qt.AlignCenter)
         self.setAcceptDrops(True)
-        self.on_image = on_image
-        self.setStyleSheet("border: 2px dashed #aaa; padding: 40px; color: #666;")
+        self.on_images = on_images
+        self.setStyleSheet("border: 2px dashed #aaa; padding: 20px; color: #666; font-size: 14px;")
 
     def dragEnterEvent(self, e):
-        if e.mimeData().hasImage() or e.mimeData().hasUrls():
+        if e.mimeData().hasUrls() or e.mimeData().hasImage():
             e.acceptProposedAction()
 
     def dropEvent(self, e):
+        paths = []
         if e.mimeData().hasImage():
-            self.on_image(e.mimeData().imageData())
+            self.on_images(["clipboard"])
         elif e.mimeData().hasUrls():
             for url in e.mimeData().urls():
                 if url.isLocalFile():
-                    self.on_image(str(url.toLocalFile()))
-                    break
+                    ext = os.path.splitext(url.toLocalFile())[1].lower()
+                    if ext in ['.png', '.jpg', '.jpeg', '.bmp', '.tiff']:
+                        paths.append(url.toLocalFile())
+            if paths:
+                self.on_images(paths)
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
-            path, _ = QFileDialog.getOpenFileName(
-                self, "选择图片", "", "Images (*.png *.jpg *.jpeg *.bmp *.tiff)"
+            paths, _ = QFileDialog.getOpenFileNames(
+                self, "选择图片(可多选)", "", "Images (*.png *.jpg *.jpeg *.bmp *.tiff)"
             )
-            if path:
-                self.on_image(path)
+            if paths:
+                self.on_images(paths)
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Offline OCR -> Paste")
-        self.resize(980, 720)
+        self.setWindowTitle("水果票据 - 批量版 (Fruit Invoice)")
+        self.resize(1100, 800)
 
-        self.current_image = None
-        self.worker = None
-        self.thread = None
-        self.result_lines = []
-        self.table_data = None
+        self.image_queue = []
+        self.current_ocr_index = -1
+        self.batch_results = []
+        
+        self.current_thread = None
+        self.current_worker = None
 
+        self.init_ui()
+        self.init_tray()
+        self.init_hotkey()
+
+    def init_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
 
         bar = QHBoxLayout()
-        self.btn_paste = QPushButton("粘贴截图 (Ctrl+V)")
+        self.btn_paste = QPushButton("粘贴截图")
         self.btn_paste.clicked.connect(self.paste_from_clipboard)
-        self.btn_load = QPushButton("打开图片")
-        self.btn_load.clicked.connect(self.load_file)
-        self.btn_ocr = QPushButton("开始识别")
-        self.btn_ocr.clicked.connect(self.run_ocr)
+        self.btn_load = QPushButton("添加图片")
+        self.btn_load.clicked.connect(self.load_files)
+        self.btn_clear = QPushButton("清空列表")
+        self.btn_clear.clicked.connect(self.clear_all)
+        self.btn_ocr = QPushButton("开始批量识别")
+        self.btn_ocr.clicked.connect(self.start_batch_ocr)
         self.btn_ocr.setEnabled(False)
+        
         bar.addWidget(self.btn_paste)
         bar.addWidget(self.btn_load)
+        bar.addWidget(self.btn_clear)
         bar.addWidget(self.btn_ocr)
         root.addLayout(bar)
 
-        self.drop = DropArea(self.set_image)
-        root.addWidget(self.drop, 2)
+        # ================= 新增：进度条 =================
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setAlignment(Qt.AlignCenter)
+        self.progress_bar.setFormat("正在识别: %v / %m")
+        self.progress_bar.setVisible(False)
+        root.addWidget(self.progress_bar)
+        # ===============================================
+
+        splitter = QSplitter(Qt.Horizontal)
+
+        left_widget = QWidget()
+        left_layout = QVBoxLayout(left_widget)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        
+        self.drop = DropArea(self.add_images_to_queue)
+        left_layout.addWidget(self.drop, 1)
+        
+        self.list_queue = QListWidget()
+        left_layout.addWidget(QLabel("待识别队列："))
+        left_layout.addWidget(self.list_queue, 2)
+        
+        del_action = QAction(self)
+        del_action.setShortcut(QKeySequence.Delete)
+        del_action.triggered.connect(self.remove_selected_from_queue)
+        self.list_queue.addAction(del_action)
+        
+        splitter.addWidget(left_widget)
+
+        right_widget = QWidget()
+        right_layout = QVBoxLayout(right_widget)
+        right_layout.setContentsMargins(0, 0, 0, 0)
 
         out_bar = QHBoxLayout()
         self.fmt = QComboBox()
-        self.fmt.addItems(["Markdown 表格", "CSV", "纯文本"])
+        self.fmt.addItems(["CSV (Excel友好)", "Markdown 表格", "纯文本"])
         self.fmt.currentIndexChanged.connect(self.refresh_preview)
-        self.btn_copy = QPushButton("一键复制")
+        self.btn_copy = QPushButton("一键复制结果")
         self.btn_copy.clicked.connect(self.copy_result)
         self.btn_copy.setEnabled(False)
-        out_bar.addWidget(QLabel("输出："))
+        
+        out_bar.addWidget(QLabel("导出格式："))
         out_bar.addWidget(self.fmt)
         out_bar.addStretch()
         out_bar.addWidget(self.btn_copy)
-        root.addLayout(out_bar)
+        right_layout.addLayout(out_bar)
 
         self.table = QTableWidget()
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
-        root.addWidget(self.table, 3)
+        right_layout.addWidget(self.table, 1)
 
         self.text_preview = QTextEdit()
         self.text_preview.setReadOnly(True)
         self.text_preview.setVisible(False)
-        root.addWidget(self.text_preview, 3)
+        right_layout.addWidget(self.text_preview, 1)
+
+        splitter.addWidget(right_widget)
+        splitter.setSizes([350, 750])
+        root.addWidget(splitter, 1)
 
         paste_act = QAction(self)
         paste_act.setShortcut(QKeySequence.Paste)
         paste_act.triggered.connect(self.paste_from_clipboard)
         self.addAction(paste_act)
 
-    def set_image(self, image):
-        if isinstance(image, str):
-            pix = QPixmap(image)
-            if pix.isNull():
-                QMessageBox.warning(self, "错误", "无法加载图片")
-                return
-            self.current_image = image
+    def init_tray(self):
+        self.tray_icon = QSystemTrayIcon(self)
+        icon_path = os.path.join(os.path.dirname(__file__), "app.ico")
+        if os.path.exists(icon_path):
+            self.tray_icon.setIcon(QIcon(icon_path))
         else:
-            pix = QPixmap.fromImage(image)
-            tmp = Path.home() / ".ocr_paste_tmp.png"
-            pix.save(str(tmp))
-            self.current_image = str(tmp)
+            self.tray_icon.setIcon(self.style().standardIcon(self.style().SP_ComputerIcon))
+            
+        tray_menu = QMenu()
+        show_action = QAction("显示窗口", self)
+        show_action.triggered.connect(self.showNormal)
+        quit_action = QAction("退出", self)
+        quit_action.triggered.connect(QApplication.instance().quit)
+        
+        tray_menu.addAction(show_action)
+        tray_menu.addSeparator()
+        tray_menu.addAction(quit_action)
+        
+        self.tray_icon.setContextMenu(tray_menu)
+        self.tray_icon.show()
 
-        scaled = pix.scaled(760, 380, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        self.drop.setPixmap(scaled)
-        self.btn_ocr.setEnabled(True)
-        self.btn_copy.setEnabled(False)
-        self.table.clear()
-        self.table_data = None
-        self.result_lines = []
+    def init_hotkey(self):
+        self.hk_filter = HotkeyFilter(self.on_hotkey_triggered)
+        QApplication.instance().installNativeEventFilter(self.hk_filter)
+        if sys.platform == 'win32':
+            ctypes.windll.user32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_SHIFT, VK_O)
 
-    def paste_from_clipboard(self):
-        img = QGuiApplication.clipboard().image()
-        if not img.isNull():
-            self.set_image(img)
+    def on_hotkey_triggered(self):
+        self.showNormal()
+        self.activateWindow()
+        self.raise_()
+        self.paste_from_clipboard()
+
+    def closeEvent(self, event):
+        if self.tray_icon.isVisible():
+            self.hide()
+            self.tray_icon.showMessage(
+                "水果票据", 
+                "已最小化到托盘，按 Ctrl+Shift+O 可快速呼出截图识别。", 
+                QSystemTrayIcon.Information, 
+                3000
+            )
+            event.ignore()
         else:
-            QMessageBox.information(self, "提示", "剪贴板中没有图片")
+            event.accept()
 
-    def load_file(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "选择图片", "", "Images (*.png *.jpg *.jpeg *.bmp *.tiff)"
-        )
-        if path:
-            self.set_image(path)
+    # ================= 队列管理 =================
+    def add_images_to_queue(self, paths):
+        for p in paths:
+            if p == "clipboard":
+                img = QGuiApplication.clipboard().image()
+                if not img.isNull():
+                    tmp = Path.home() / ".ocr_paste_tmp.png"
+                    img.save(str(tmp))
+                    p = str(tmp)
+                else:
+                    QMessageBox.information(self, "提示", "剪贴板中没有图片")
+                    continue
 
-    def run_ocr(self):
-        if not self.current_image:
-            return
+            if p not in self.image_queue:
+                self.image_queue.append(p)
+                item = QListWidgetItem(os.path.basename(p))
+                item.setData(Qt.UserRole, p)
+                self.list_queue.addItem(item)
+        
+        self.btn_ocr.setEnabled(len(self.image_queue) > 0)
+        if self.current_ocr_index == -1:
+            self.table.setRowCount(0)
+            self.table.setColumnCount(0)
+            self.btn_copy.setEnabled(False)
+
+    def remove_selected_from_queue(self):
+        for item in self.list_queue.selectedItems():
+            row = self.list_queue.row(item)
+            path = item.data(Qt.UserRole)
+            self.list_queue.takeItem(row)
+            if path in self.image_queue:
+                self.image_queue.remove(path)
+        self.btn_ocr.setEnabled(len(self.image_queue) > 0)
+
+    def clear_all(self):
+        self.image_queue.clear()
+        self.list_queue.clear()
+        self.batch_results.clear()
+        self.table.setRowCount(0)
+        self.table.setColumnCount(0)
+        self.text_preview.clear()
         self.btn_ocr.setEnabled(False)
         self.btn_copy.setEnabled(False)
-        self.thread = QThread(self)
-        self.worker = OCRWorker(self.current_image)
-        self.worker.moveToThread(self.thread)
-        self.thread.started.connect(self.worker.run)
-        self.worker.finished.connect(self.on_ocr_done)
-        self.worker.error.connect(self.on_ocr_error)
-        self.worker.finished.connect(self.thread.quit)
-        self.worker.finished.connect(self.worker.deleteLater)
-        self.thread.finished.connect(self.thread.deleteLater)
-        self.thread.start()
+        self.progress_bar.setVisible(False)
 
-    def on_ocr_done(self, raw_result):
-        self.btn_ocr.setEnabled(True)
-        if raw_result["type"] == "table":
-            self.table_data = raw_result["data"]
-            self.result_lines = []
-        else:
-            self.result_lines = structure_text(raw_result["data"])
-            self.table_data = None
-        self.refresh_preview()
-        self.btn_copy.setEnabled(True)
+    def paste_from_clipboard(self):
+        self.add_images_to_queue(["clipboard"])
 
-    def on_ocr_error(self, msg):
-        self.btn_ocr.setEnabled(True)
-        QMessageBox.critical(self, "识别失败", msg)
+    def load_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "选择图片(可多选)", "", "Images (*.png *.jpg *.jpeg *.bmp *.tiff)"
+        )
+        if paths:
+            self.add_images_to_queue(paths)
 
-    def refresh_preview(self):
-        if self.table_data is not None:
-            rows = self.table_data
-            self.table.setVisible(True)
-            self.text_preview.setVisible(False)
-            self.table.setRowCount(len(rows))
-            self.table.setColumnCount(max(len(r) for r in rows) if rows else 0)
-            for i, row in enumerate(rows):
-                for j, cell in enumerate(row):
-                    self.table.setItem(i, j, QTableWidgetItem(str(cell)))
-            self.table.resizeColumnsToContents()
+    # ================= 识别核心逻辑 =================
+    def start_batch_ocr(self):
+        if not self.image_queue:
+            return
+        
+        self.btn_ocr.setEnabled(False)
+        self.btn_clear.setEnabled(False)
+        self.btn_load.setEnabled(False)
+        self.btn_copy.setEnabled(False)
+        
+        self.current_ocr_index = 0
+        self.batch_results.clear()
+        self.list_queue.clearSelection()
+        
+        self.table.setColumnCount(len(BATCH_HEADERS))
+        self.table.setHorizontalHeaderLabels(BATCH_HEADERS)
+        self.table.setRowCount(0)
+
+        # ================= 初始化进度条 =================
+        self.progress_bar.setMaximum(len(self.image_queue))
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(True)
+        # ===============================================
+
+        self.process_next_image()
+
+    def process_next_image(self):
+        if self.current_ocr_index >= len(self.image_queue):
+            self.on_batch_finished()
             return
 
-        self.table.setVisible(False)
-        self.text_preview.setVisible(True)
-        mode = self.fmt.currentText()
-        if mode == "纯文本":
-            self.text_preview.setPlainText("\n".join(f"{k}: {v}" for k, v in self.result_lines))
-        else:
-            self.text_preview.setPlainText(self.render_table_from_lines())
+        self.list_queue.setCurrentRow(self.current_ocr_index)
+        img_path = self.image_queue[self.current_ocr_index]
+        
+        self.statusBar().showMessage(f"正在识别 ({self.current_ocr_index + 1}/{len(self.image_queue)}): {os.path.basename(img_path)}")
 
-    def render_table_from_lines(self):
-        pairs = self.result_lines
-        if not pairs:
-            return ""
-        if self.fmt.currentText() == "Markdown 表格":
-            return to_markdown([["字段", "值"]] + [[k, v] for k, v in pairs])
-        if self.fmt.currentText() == "CSV":
-            return to_csv([["字段", "值"]] + [[k, v] for k, v in pairs])
-        return "\n".join(f"{k}\t{v}" for k, v in pairs)
+        self.current_thread = QThread(self)
+        self.current_worker = OCRWorker(img_path)
+        self.current_worker.moveToThread(self.current_thread)
+        
+        self.current_thread.started.connect(self.current_worker.run)
+        self.current_worker.finished.connect(self.on_single_ocr_done)
+        self.current_worker.error.connect(self.on_single_ocr_error)
+        
+        self.current_worker.finished.connect(self.current_thread.quit)
+        self.current_worker.finished.connect(self.current_worker.deleteLater)
+        self.current_thread.finished.connect(self.current_thread.deleteLater)
+        
+        self.current_thread.start()
+
+    def on_single_ocr_done(self, raw_result):
+        img_path = self.image_queue[self.current_ocr_index]
+        filename = os.path.basename(img_path)
+        
+        pairs = structure_text(raw_result["data"])
+        row_data = [filename]
+        
+        is_low_conf = raw_result.get("avg_score", 1.0) < 0.85
+        if is_low_conf:
+            row_data[0] = f"⚠️ {filename}" 
+        
+        pair_dict = dict(pairs)
+        
+        for header in BATCH_HEADERS[1:-1]:
+            row_data.append(pair_dict.get(header, ""))
+        
+        other_items = [f"{k}:{v}" for k, v in pairs if k not in BATCH_HEADERS[1:-1]]
+        row_data.append("; ".join(other_items))
+        
+        self.batch_results.append((row_data, is_low_conf))
+        self.current_ocr_index += 1
+        
+        # ================= 更新进度条 =================
+        self.progress_bar.setValue(self.current_ocr_index)
+        # ==============================================
+        
+        self.process_next_image()
+
+    def on_single_ocr_error(self, msg):
+        img_path = self.image_queue[self.current_ocr_index]
+        filename = os.path.basename(img_path)
+        self.batch_results.append(([filename, "识别失败", msg, "", "", ""], True))
+        self.current_ocr_index += 1
+        
+        # ================= 更新进度条 =================
+        self.progress_bar.setValue(self.current_ocr_index)
+        # ==============================================
+        
+        self.process_next_image()
+
+    def on_batch_finished(self):
+        self.statusBar().showMessage("批量识别完成！", 5000)
+        self.btn_ocr.setEnabled(True)
+        self.btn_clear.setEnabled(True)
+        self.btn_load.setEnabled(True)
+        self.btn_copy.setEnabled(True)
+        self.current_ocr_index = -1
+        self.progress_bar.setVisible(False) # 隐藏进度条
+        self.refresh_preview()
+
+    # ================= 预览与输出 =================
+    def refresh_preview(self):
+        if not self.batch_results:
+            return
+
+        self.table.setVisible(True)
+        self.text_preview.setVisible(False)
+        
+        self.table.setRowCount(len(self.batch_results))
+        for i, (row, is_low_conf) in enumerate(self.batch_results):
+            for j, cell in enumerate(row):
+                item = QTableWidgetItem(str(cell))
+                if is_low_conf:
+                    item.setForeground(Qt.red)
+                self.table.setItem(i, j, item)
+        
+        self.table.resizeColumnsToContents()
+        self.btn_copy.setEnabled(True)
 
     def copy_result(self):
         import pyperclip
-        if self.table_data is not None:
-            rows = self.table_data
-            mode = self.fmt.currentText()
-            if mode == "CSV":
-                text = to_csv(rows)
-            elif mode == "纯文本":
-                text = "\n".join("\t".join(str(c) for c in r) for r in rows)
-            else:
-                text = to_markdown(rows)
+        mode = self.fmt.currentText()
+        data_only = [row for row, _ in self.batch_results]
+        
+        if mode == "CSV (Excel友好)":
+            text = to_csv([BATCH_HEADERS] + data_only)
+        elif mode == "Markdown 表格":
+            text = to_markdown([BATCH_HEADERS] + data_only)
         else:
-            mode = self.fmt.currentText()
-            if mode == "纯文本":
-                text = "\n".join(f"{k}: {v}" for k, v in self.result_lines)
-            elif mode == "CSV":
-                text = to_csv([["字段", "值"]] + [[k, v] for k, v in self.result_lines])
-            else:
-                text = to_markdown([["字段", "值"]] + [[k, v] for k, v in self.result_lines])
+            text = "\n".join("\t".join(str(c) for c in r) for r in [BATCH_HEADERS] + data_only)
+            
         pyperclip.copy(text)
-        self.statusBar().showMessage("已复制，可直接粘贴到 Excel / 飞书 / Notion", 3000)
+        self.statusBar().showMessage("已复制所有结果，可直接粘贴到 Excel / 飞书 / Notion", 4000)
 
 
 def main():
     app = QApplication(sys.argv)
+    
+    icon_path = os.path.join(os.path.dirname(__file__), "app.ico")
+    if os.path.exists(icon_path):
+        app.setWindowIcon(QIcon(icon_path))
+
+    splash_pix = QPixmap(400, 200)
+    splash_pix.fill(Qt.white)
+    splash = QSplashScreen(splash_pix, Qt.WindowStaysOnTopHint)
+    splash.showMessage("水果票据正在加载 AI 引擎，请稍候...", Qt.AlignCenter | Qt.AlignBottom, Qt.black)
+    splash.show()
+    app.processEvents()
+
+    from ocr_worker import OCRWorker
+    try:
+        OCRWorker.get_ocr()
+    except Exception as e:
+        print("OCR 预热失败:", e)
+
     win = MainWindow()
     win.show()
+    splash.finish(win)
+    
     sys.exit(app.exec())
-
 
 if __name__ == "__main__":
     main()

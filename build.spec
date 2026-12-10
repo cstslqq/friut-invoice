@@ -9,11 +9,10 @@ datas = [
 ]
 binaries = []
 # 显式添加极易漏掉的依赖
-# 加入了 skimage (scikit-image), lmdb (可能是隐藏依赖)
 hiddenimports = [
     'paddleocr', 'paddle', 'pyclipper', 'shapely', 'pypinyin', 
     'imghdr', 'skimage', 'lmdb',
-    'scipy.special._cdflib'  # <--- 【修改点1】修复 scipy 缺少 _cdflib 的报错
+    'scipy.special._cdflib'  # 修复 scipy 缺少 _cdflib 的报错
 ]
 
 # 核心修复：强制收集 paddleocr 和 paddle 的所有数据文件、二进制文件和隐藏模块
@@ -33,7 +32,7 @@ datas += tmp_datas
 binaries += tmp_binaries
 hiddenimports += tmp_hiddenimports
 
-# 【新增】强制收集 imgaug 的全部文件，解决缺少 imgaug 的报错
+# 强制收集 imgaug 的全部文件，解决缺少 imgaug 的报错
 tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('imgaug')
 datas += tmp_datas
 binaries += tmp_binaries
@@ -49,12 +48,30 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        # 移除了 scipy，因为 skimage 强依赖它
+        # 移除 PaddleOCR / 科学计算不需要的庞大依赖
         'matplotlib', 'pandas', 'sklearn',
         'IPython', 'jupyter', 'notebook', 'tkinter',
         'modelscope', 'pytest', 'sphinx',
-        'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets',
-        'PySide6.Qt3DCore', 'PySide6.QtMultimedia',
+        
+        # 【P0 优化】剔除无关的 PySide6 子模块，显著减小打包体积
+        # 由于本程序纯离线且界面简单，以下高级/网络/多媒体模块完全用不到
+        'PySide6.QtWebEngineCore', 
+        'PySide6.QtWebEngineWidgets',
+        'PySide6.QtWebChannel',
+        'PySide6.Qt3DCore', 
+        'PySide6.QtMultimedia',
+        'PySide6.QtMultimediaWidgets',
+        'PySide6.QtNetwork',       # 纯离线应用无需 Qt 的网络模块
+        'PySide6.QtPdf',
+        'PySide6.QtPdfWidgets',
+        'PySide6.QtQml',
+        'PySide6.QtQuick',
+        'PySide6.QtQuick3D',
+        'PySide6.QtQuickWidgets',
+        'PySide6.QtSql',
+        'PySide6.QtTest',
+        'PySide6.QtCharts',
+        'PySide6.QtDataVisualization',
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
@@ -70,7 +87,7 @@ exe = EXE(
     [],
     exclude_binaries=True,     # 保持 True 即可生成免安装的文件夹版（绿色版）
     name='FruitInvoice',
-    icon='app.ico',            # <--- 【修改点2】添加程序图标
+    icon='app.ico',            # 添加程序图标
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
