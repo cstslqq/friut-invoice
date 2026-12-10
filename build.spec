@@ -1,20 +1,55 @@
 # -*- mode: python ; coding: utf-8 -*-
+from PyInstaller.utils.hooks import collect_all
+
+# 初始化打包列表
+datas = [
+    ('models/det', 'models/det'),
+    ('models/rec', 'models/rec'),
+    ('models/cls', 'models/cls'),
+]
+binaries = []
+# 显式添加极易漏掉的依赖
+# 加入了 skimage (scikit-image), lmdb (可能是隐藏依赖)
+hiddenimports = [
+    'paddleocr', 'paddle', 'pyclipper', 'shapely', 'pypinyin', 
+    'imghdr', 'skimage', 'lmdb'
+]
+
+# 核心修复：强制收集 paddleocr 和 paddle 的所有数据文件、二进制文件和隐藏模块
+tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('paddleocr')
+datas += tmp_datas
+binaries += tmp_binaries
+hiddenimports += tmp_hiddenimports
+
+tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('paddle')
+datas += tmp_datas
+binaries += tmp_binaries
+hiddenimports += tmp_hiddenimports
+
+# 为了保证 skimage 能正常工作，强制收集 scikit-image 的全部文件
+tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('skimage')
+datas += tmp_datas
+binaries += tmp_binaries
+hiddenimports += tmp_hiddenimports
+
+# 【新增】强制收集 imgaug 的全部文件，解决缺少 imgaug 的报错
+tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('imgaug')
+datas += tmp_datas
+binaries += tmp_binaries
+hiddenimports += tmp_hiddenimports
 
 a = Analysis(
     ['main.py'],
     pathex=[],
-    binaries=[],
-    datas=[
-        ('models/det', 'models/det'),
-        ('models/rec', 'models/rec'),
-        ('models/cls', 'models/cls'),
-    ],
-    hiddenimports=['paddleocr', 'paddle'],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        'matplotlib', 'pandas', 'scipy', 'sklearn',
+        # 移除了 scipy，因为 skimage 强依赖它
+        'matplotlib', 'pandas', 'sklearn',
         'IPython', 'jupyter', 'notebook', 'tkinter',
         'modelscope', 'pytest', 'sphinx',
         'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets',
@@ -33,7 +68,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='OfflineOCR',
+    name='FruitInvoice',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -50,5 +85,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name='OfflineOCR',
+    name='FruitInvoice',
 )

@@ -1,25 +1,33 @@
 [Setup]
-AppName=Offline OCR Paste
+; 软件名称
+AppName=FruitInvoice
 AppVersion=1.0.0
-DefaultDirName={autopf}\OfflineOCR
-DefaultGroupName=Offline OCR Paste
+; 默认安装目录
+DefaultDirName={autopf}\FruitInvoice
+; 开始菜单组名
+DefaultGroupName=FruitInvoice
 OutputDir=installer_output
-OutputBaseFilename=OfflineOCR_Setup_v1.0.0
+; 最终生成的安装包名称
+OutputBaseFilename=FruitInvoice_Setup_v1.0.0
 Compression=lzma2
 SolidCompression=yes
-ArchitecturesInstallIn64BitMode=x64
+; 修复弃用警告，使用 x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 
 [Files]
-Source: "dist\OfflineOCR\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 源路径已同步修改为 dist\FruitInvoice\*
+Source: "dist\FruitInvoice\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\Offline OCR Paste"; Filename: "{app}\OfflineOCR.exe"
-Name: "{autodesktop}\Offline OCR Paste"; Filename: "{app}\OfflineOCR.exe"; Tasks: desktopicon
+; 快捷方式目标已同步修改为 FruitInvoice.exe
+Name: "{group}\FruitInvoice"; Filename: "{app}\FruitInvoice.exe"
+Name: "{autodesktop}\FruitInvoice"; Filename: "{app}\FruitInvoice.exe"; Tasks: desktopicon
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："
 
 [Run]
-Filename: "{app}\OfflineOCR.exe"; Description: "启动 Offline OCR Paste"; Flags: nowait postinstall skipifsilent
+; 启动目标已同步修改为 FruitInvoice.exe
+Filename: "{app}\FruitInvoice.exe"; Description: "启动 FruitInvoice"; Flags: nowait postinstall skipifsilent
