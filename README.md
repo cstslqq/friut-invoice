@@ -5,6 +5,8 @@
 
 水果票据 是一款无需联网、完全在本地运行的轻量级文字识别提取工具。只需截图或拖入图片，即可利用本地 AI 引擎极速提取文字，并自动结构化为发票字段、名片信息或 CSV 表格，一键复制直接粘贴至 Excel、飞书或 Notion。
 
+![5C07F92C-AFE4-40bf-BB6F-5EC48E9E0B8A.png](https://raw.gitcode.com/user-images/assets/11515233/0edac4f6-505b-4ce1-ad00-199be9947493/5C07F92C-AFE4-40bf-BB6F-5EC48E9E0B8A.png '5C07F92C-AFE4-40bf-BB6F-5EC48E9E0B8A.png')
+
 📥 下载地址
 
 GitCode（含安装包，推荐）：https://gitcode.com/cstslqq/friut-invoice
