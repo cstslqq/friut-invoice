@@ -12,7 +12,8 @@ binaries = []
 # 加入了 skimage (scikit-image), lmdb (可能是隐藏依赖)
 hiddenimports = [
     'paddleocr', 'paddle', 'pyclipper', 'shapely', 'pypinyin', 
-    'imghdr', 'skimage', 'lmdb'
+    'imghdr', 'skimage', 'lmdb',
+    'scipy.special._cdflib'  # <--- 【修改点1】修复 scipy 缺少 _cdflib 的报错
 ]
 
 # 核心修复：强制收集 paddleocr 和 paddle 的所有数据文件、二进制文件和隐藏模块
@@ -67,13 +68,14 @@ exe = EXE(
     pyz,
     a.scripts,
     [],
-    exclude_binaries=True,
+    exclude_binaries=True,     # 保持 True 即可生成免安装的文件夹版（绿色版）
     name='FruitInvoice',
+    icon='app.ico',            # <--- 【修改点2】添加程序图标
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    console=False,
+    console=False,             # 关闭黑框控制台
     disable_windowed_traceback=False,
 )
 
