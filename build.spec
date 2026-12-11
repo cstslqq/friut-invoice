@@ -6,6 +6,7 @@ datas = [
     ('models/det', 'models/det'),
     ('models/rec', 'models/rec'),
     ('models/cls', 'models/cls'),
+	('app.ico', '.'),  # <--- 新增这一行，把图标打包到根目录
 ]
 binaries = []
 # 显式添加极易漏掉的依赖

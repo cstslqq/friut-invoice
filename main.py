@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QPushButton, QLabel, QTableWidget, QTableWidgetItem,
     QComboBox, QTextEdit, QFileDialog, QMessageBox, QAbstractItemView,
     QListWidget, QListWidgetItem, QSplitter, QSystemTrayIcon, QMenu,
-    QSplashScreen, QProgressBar
+    QSplashScreen, QProgressBar, QStyle # <--- 新增导入 QStyle
 )
 
 from ocr_worker import OCRWorker
@@ -25,6 +25,14 @@ WM_HOTKEY = 0x0312
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 VK_O = 0x4F
+
+# 获取正确的资源路径 (兼容 PyInstaller 打包后的环境)
+def get_resource_path(relative_path):
+    try:
+        base_path = sys._MEIPASS
+    except Exception:
+        base_path = os.path.abspath(".")
+    return os.path.join(base_path, relative_path)
 
 class HotkeyFilter(QAbstractNativeEventFilter):
     def __init__(self, callback):
@@ -180,11 +188,13 @@ class MainWindow(QMainWindow):
 
     def init_tray(self):
         self.tray_icon = QSystemTrayIcon(self)
-        icon_path = os.path.join(os.path.dirname(__file__), "app.ico")
+        icon_path = get_resource_path("app.ico")
+        
         if os.path.exists(icon_path):
             self.tray_icon.setIcon(QIcon(icon_path))
         else:
-            self.tray_icon.setIcon(self.style().standardIcon(self.style().SP_ComputerIcon))
+            # 【修复点】使用正确的 QStyle 枚举
+            self.tray_icon.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon))
             
         tray_menu = QMenu()
         show_action = QAction("显示窗口", self)
@@ -297,11 +307,9 @@ class MainWindow(QMainWindow):
         self.table.setHorizontalHeaderLabels(BATCH_HEADERS)
         self.table.setRowCount(0)
 
-        # ================= 初始化进度条 =================
         self.progress_bar.setMaximum(len(self.image_queue))
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(True)
-        # ===============================================
 
         self.process_next_image()
 
@@ -351,10 +359,7 @@ class MainWindow(QMainWindow):
         self.batch_results.append((row_data, is_low_conf))
         self.current_ocr_index += 1
         
-        # ================= 更新进度条 =================
         self.progress_bar.setValue(self.current_ocr_index)
-        # ==============================================
-        
         self.process_next_image()
 
     def on_single_ocr_error(self, msg):
@@ -363,10 +368,7 @@ class MainWindow(QMainWindow):
         self.batch_results.append(([filename, "识别失败", msg, "", "", ""], True))
         self.current_ocr_index += 1
         
-        # ================= 更新进度条 =================
         self.progress_bar.setValue(self.current_ocr_index)
-        # ==============================================
-        
         self.process_next_image()
 
     def on_batch_finished(self):
@@ -376,7 +378,7 @@ class MainWindow(QMainWindow):
         self.btn_load.setEnabled(True)
         self.btn_copy.setEnabled(True)
         self.current_ocr_index = -1
-        self.progress_bar.setVisible(False) # 隐藏进度条
+        self.progress_bar.setVisible(False)
         self.refresh_preview()
 
     # ================= 预览与输出 =================
@@ -417,7 +419,8 @@ class MainWindow(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     
-    icon_path = os.path.join(os.path.dirname(__file__), "app.ico")
+    # 【修复点】使用 get_resource_path 获取
+    icon_path = get_resource_path("app.ico")
     if os.path.exists(icon_path):
         app.setWindowIcon(QIcon(icon_path))
 
