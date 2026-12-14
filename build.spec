@@ -1,4 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
 from PyInstaller.utils.hooks import collect_all
 
 # 初始化打包列表
@@ -6,34 +7,37 @@ datas = [
     ('models/det', 'models/det'),
     ('models/rec', 'models/rec'),
     ('models/cls', 'models/cls'),
-	('app.ico', '.'),  # <--- 新增这一行，把图标打包到根目录
+    ('app.ico', '.'),  # 把图标打包到根目录
 ]
 binaries = []
-# 显式添加极易漏掉的依赖
 hiddenimports = [
     'paddleocr', 'paddle', 'pyclipper', 'shapely', 'pypinyin', 
-    'imghdr', 'skimage', 'lmdb',
+    'imghdr', 'skimage', 'lmdb', 'numpy',
     'scipy.special._cdflib'  # 修复 scipy 缺少 _cdflib 的报错
 ]
 
-# 核心修复：强制收集 paddleocr 和 paddle 的所有数据文件、二进制文件和隐藏模块
+# 核心修复：强制收集所有大库
 tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('paddleocr')
 datas += tmp_datas
 binaries += tmp_binaries
 hiddenimports += tmp_hiddenimports
 
+# 收集 paddle 并【过滤掉庞大的 GPU 库】
 tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('paddle')
 datas += tmp_datas
-binaries += tmp_binaries
 hiddenimports += tmp_hiddenimports
+for src, dest in tmp_binaries:
+    filename = os.path.basename(src).lower()
+    if ('paddle' in src and 'libs' in src):
+        if any(gpu_keyword in filename for gpu_keyword in ['cuda', 'cudnn', 'cublas', 'curand', 'nvrtc']):
+            continue # 跳过 GPU 库
+    binaries.append((src, dest))
 
-# 为了保证 skimage 能正常工作，强制收集 scikit-image 的全部文件
 tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('skimage')
 datas += tmp_datas
 binaries += tmp_binaries
 hiddenimports += tmp_hiddenimports
 
-# 强制收集 imgaug 的全部文件，解决缺少 imgaug 的报错
 tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('imgaug')
 datas += tmp_datas
 binaries += tmp_binaries
@@ -49,20 +53,22 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        # 移除 PaddleOCR / 科学计算不需要的庞大依赖
+        # 移除科学计算不需要的庞大依赖（这些安全，可以排除）
         'matplotlib', 'pandas', 'sklearn',
         'IPython', 'jupyter', 'notebook', 'tkinter',
         'modelscope', 'pytest', 'sphinx',
         
-        # 【P0 优化】剔除无关的 PySide6 子模块，显著减小打包体积
-        # 由于本程序纯离线且界面简单，以下高级/网络/多媒体模块完全用不到
+        # 剔除完全没用到的第三方库
+        'pymupdf', 'fitz', 'lxml', 'Cython', 'docx', 'google', 'chardet',
+        
+        # PySide6 深度瘦身
         'PySide6.QtWebEngineCore', 
         'PySide6.QtWebEngineWidgets',
         'PySide6.QtWebChannel',
         'PySide6.Qt3DCore', 
         'PySide6.QtMultimedia',
         'PySide6.QtMultimediaWidgets',
-        'PySide6.QtNetwork',       # 纯离线应用无需 Qt 的网络模块
+        'PySide6.QtNetwork',
         'PySide6.QtPdf',
         'PySide6.QtPdfWidgets',
         'PySide6.QtQml',
@@ -73,6 +79,14 @@ a = Analysis(
         'PySide6.QtTest',
         'PySide6.QtCharts',
         'PySide6.QtDataVisualization',
+        'PySide6.translations',    
+        'PySide6.QtTranslations',
+
+        # SciPy 瘦身
+        'scipy.spatial', 'scipy.optimize', 'scipy.stats', 
+        'scipy.sparse', 'scipy.signal', 'scipy.fft', 'scipy.interpolate',
+        
+        # 【千万别在这里写 'paddle', 'paddleocr', 'skimage', 'numpy'】
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
@@ -86,14 +100,14 @@ exe = EXE(
     pyz,
     a.scripts,
     [],
-    exclude_binaries=True,     # 保持 True 即可生成免安装的文件夹版（绿色版）
+    exclude_binaries=True,
     name='FruitInvoice',
-    icon='app.ico',            # 添加程序图标
+    icon='app.ico',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    console=False,             # 关闭黑框控制台
+    console=False,
     disable_windowed_traceback=False,
 )
 
