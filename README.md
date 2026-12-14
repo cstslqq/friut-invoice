@@ -1,4 +1,5 @@
 🍎 水果票据 (Fruit Invoice)
+
 纯本地离线 OCR · 智能结构化提取 · 无缝粘贴神器
 
 保护您的数据隐私，像切水果一样轻松处理发票、名片与表格。
@@ -24,6 +25,7 @@ https://gitcode.com/cstslqq/friut-invoice
 https://github.com/cstslqq/friut-invoice
 
 ✨ 核心功能
+
 🔒 绝对离线，杜绝泄密：内置轻量级 AI 引擎，断网状态下完美运行，数据 100% 留在您的电脑中，不传云端。
 
 ⚡ 极简工作流：截图/拖图 → 自动识别 → 一键复制 → Ctrl+V 粘贴，告别繁琐的手动录入。
@@ -33,6 +35,7 @@ https://github.com/cstslqq/friut-invoice
 🚀 极速启动：基于 PySide6 打造原生 Windows 界面，轻量无广告，即开即用。
 
 💼 适用场景
+
 财务/报销：纸质发票拍照，一键提取金额与税号，直接粘贴到报销单。
 
 商务/销售：名片拍照，秒提姓名电话公司，轻松导入通讯录。
@@ -42,6 +45,7 @@ https://github.com/cstslqq/friut-invoice
 涉密办公：处理敏感合同、内部报表，物理隔绝外部网络风险。
 
 🚨 【必读】安装与使用重要提示
+
 在您首次安装和使用本软件之前，请务必了解以下三点（非常重要）：
 
 1. 🛡️ 关于杀毒软件误报
@@ -68,6 +72,7 @@ https://github.com/cstslqq/friut-invoice
 提取与粘贴：点击“开始识别”，在下方选择您需要的格式（Markdown / CSV / 纯文本），点击“一键复制”，前往目标软件 Ctrl + V 即可。
 
 ❓ 常见问题 (FAQ)
+
 Q: 提示缺少 VCRUNTIME140.dll 怎么办？
 A: 极少数未更新过系统补丁的 Windows 可能会遇到此问题，请去微软官网下载并安装最新的 Microsoft Visual C++ Redistributable 即可解决。
 
@@ -78,6 +83,7 @@ Q: 支持苹果 Mac 电脑吗？
 A: 目前 v1.0 版本主要针对 Windows 环境（Windows 10 / 11）编译发布。Mac 版本正在适配计划中。
 
 ☕ 赞助与支持
+
 如果“水果票据”帮你节省了宝贵的时间，或者你单纯喜欢这个无广告、纯本地的良心小工具，欢迎请开发者喝杯咖啡 ☕！你的每一份支持，都是持续更新、适配更多场景（如接入更强大的表格识别、Mac 版本等）的最大动力。
 
 <div align="center"> <img src="https://raw.gitcode.com/user-images/assets/11515233/0db10e1a-632a-4074-b1d8-1d9d573ec29c/IMG_8976.jpeg" width="220" alt="微信赞赏码" style="margin-right: 30px; border-radius: 8px;"/> <img src="https://raw.gitcode.com/user-images/assets/11515233/f03efb3f-79e4-4355-88df-7fa551b335a0/IMG_8975.jpeg" width="220" alt="支付宝赞赏码" style="border-radius: 8px;"/> </div>
