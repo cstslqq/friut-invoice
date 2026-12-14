@@ -23,7 +23,8 @@ from ocr_worker import OCRWorker
 from structurer import structure_text
 from formats import to_markdown, to_csv
 
-BATCH_HEADERS = ["文件名", "发票号码", "开票日期", "金额", "税号", "其他字段"]
+# 【修改点】更新表头以兼容新的明细列
+BATCH_HEADERS = ["文件名", "发票号码/单号", "开票日期", "金额", "税号", "明细/备注", "其他字段"]
 
 WM_HOTKEY = 0x0312
 MOD_CONTROL = 0x0002
@@ -99,7 +100,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("水果票据 - 批量版 (Fruit Invoice)")
-        self.resize(1100, 800)
+        self.resize(1150, 800) # 稍微加宽一点以容纳明细列
 
         self.image_queue = []
         self.batch_results = []
@@ -152,23 +153,21 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.btn_ocr)
         root.addLayout(bar)
 
-        # ================= 进度条与提示文字容器 =================
+        # 进度条与提示文字容器
         progress_layout = QHBoxLayout()
         
-        # 统一的状态提示标签
         self.lbl_status = QLabel("")
         self.lbl_status.setVisible(False)
         
         self.progress_bar = QProgressBar()
         self.progress_bar.setAlignment(Qt.AlignCenter)
-        self.progress_bar.setFormat("")  # 进度条内部不再显示文字
+        self.progress_bar.setFormat("")  
         self.progress_bar.setVisible(False)
         
         progress_layout.addWidget(self.lbl_status)
         progress_layout.addWidget(self.progress_bar, 1)
         
         root.addLayout(progress_layout)
-        # ========================================================
 
         splitter = QSplitter(Qt.Horizontal)
 
@@ -226,7 +225,7 @@ class MainWindow(QMainWindow):
         right_layout.addWidget(self.text_preview, 1)
 
         splitter.addWidget(right_widget)
-        splitter.setSizes([350, 750])
+        splitter.setSizes([300, 850]) # 左侧稍微给窄一点，把空间留给明细
         root.addWidget(splitter, 1)
 
         paste_act = QAction(self)
@@ -350,9 +349,9 @@ class MainWindow(QMainWindow):
         self.total_tasks = len(self.image_queue)
         self.completed_tasks = 0
         
-        # 判断引擎是否已加载，设置对应的状态文字和样式
+        # 判断引擎是否已加载
         if OCRWorker._ocr_instance is None:
-            self.progress_bar.setRange(0, 0) # 不确定模式（滚动动画）
+            self.progress_bar.setRange(0, 0) 
             self.lbl_status.setText("⚡ 引擎正在加载中，请耐心等待...")
             self.lbl_status.setStyleSheet("color: #E67E22; font-weight: bold; font-size: 13px;")
         else:
@@ -393,25 +392,25 @@ class MainWindow(QMainWindow):
         other_items = [f"{k}:{v}" for k, v in pairs if k not in BATCH_HEADERS[1:-1]]
         row_data.append("; ".join(other_items))
         
-        invoice_no = pair_dict.get("发票号码", "")
+        # 查重逻辑：移除可能存在的长度异常标记，保证查重准确
+        invoice_no = pair_dict.get("发票号码/单号", "")
         is_duplicate = False
         if invoice_no:
-            if invoice_no in self.processed_invoices:
+            clean_no = invoice_no.replace(" [⚠️长度异常]", "")
+            if clean_no in self.processed_invoices:
                 is_duplicate = True
             else:
-                self.processed_invoices.add(invoice_no)
+                self.processed_invoices.add(clean_no)
                 
         self.results_dict[index] = (row_data, is_low_conf, is_duplicate, img_path)
         
         self.completed_tasks += 1
         
-        # 如果引擎刚加载完毕，切换文字和样式
         if self.progress_bar.maximum() == 0:
             self.progress_bar.setRange(0, self.total_tasks)
             self.lbl_status.setStyleSheet("color: #3498DB; font-weight: bold; font-size: 13px;")
             self.statusBar().showMessage("AI 引擎加载完毕，正在高速识别...")
             
-        # 更新进度和文字
         self.lbl_status.setText(f"正在识别 {self.completed_tasks} / {self.total_tasks} ...")
         self.progress_bar.setValue(self.completed_tasks)
         
@@ -421,7 +420,8 @@ class MainWindow(QMainWindow):
     def on_single_ocr_error(self, msg, index):
         img_path = self.image_queue[index]
         filename = os.path.basename(img_path)
-        self.results_dict[index] = ([filename, "识别失败", msg, "", "", ""], True, False, img_path)
+        # 保证报错时行数据长度与表头一致
+        self.results_dict[index] = ([filename, "识别失败", "", "", "", "", msg], True, False, img_path)
         
         self.completed_tasks += 1
         
@@ -481,7 +481,12 @@ class MainWindow(QMainWindow):
                     
                 self.table.setItem(i, j, item)
         
+        # 调整列宽，限制明细列不要过宽
         self.table.resizeColumnsToContents()
+        detail_col_idx = BATCH_HEADERS.index("明细/备注")
+        if self.table.columnWidth(detail_col_idx) > 250:
+            self.table.setColumnWidth(detail_col_idx, 250)
+
         self.btn_copy.setEnabled(True)
         self.btn_export.setEnabled(True)
 
@@ -544,8 +549,9 @@ class MainWindow(QMainWindow):
                             max_length = len(str(cell.value))
                     except:
                         pass
+                # 基础宽度，限制最大宽度，防止明细列拉得太长
                 adjusted_width = (max_length + 2) * 1.2
-                ws.column_dimensions[column].width = min(adjusted_width, 50)
+                ws.column_dimensions[column].width = min(adjusted_width, 40)
 
             wb.save(file_path)
             self.statusBar().showMessage(f"已成功导出至：{file_path}", 5000)
