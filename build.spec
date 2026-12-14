@@ -59,7 +59,7 @@ a = Analysis(
         'modelscope', 'pytest', 'sphinx',
         
         # 剔除完全没用到的第三方库
-        'pymupdf', 'fitz', 'lxml', 'Cython', 'docx', 'google', 'chardet',
+        'pymupdf', 'fitz', 'lxml', 'Cython', 'docx', 'chardet',
         
         # PySide6 深度瘦身
         'PySide6.QtWebEngineCore', 
@@ -81,10 +81,6 @@ a = Analysis(
         'PySide6.QtDataVisualization',
         'PySide6.translations',    
         'PySide6.QtTranslations',
-
-        # SciPy 瘦身
-        'scipy.spatial', 'scipy.optimize', 'scipy.stats', 
-        'scipy.sparse', 'scipy.signal', 'scipy.fft', 'scipy.interpolate',
         
         # 【千万别在这里写 'paddle', 'paddleocr', 'skimage', 'numpy'】
     ],
