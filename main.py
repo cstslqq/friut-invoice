@@ -4,15 +4,17 @@ import re
 import ctypes
 import uuid
 import tempfile
-import urllib.request
 from ctypes import wintypes
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
-from PySide6.QtCore import Qt, QAbstractNativeEventFilter, QThread, QObject, Signal, QPointF
+from PySide6.QtCore import (
+    Qt, QAbstractNativeEventFilter, QThread, QObject, Signal, QPointF,
+    QTimer, QUrl
+)
 from PySide6.QtGui import (
     QPixmap, QAction, QKeySequence, QGuiApplication, QIcon,
-    QColor, QBrush, QImage, QPainter, QPen
+    QColor, QBrush, QImage, QPainter, QPen, QDesktopServices
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -20,7 +22,7 @@ from PySide6.QtWidgets import (
     QComboBox, QTextEdit, QFileDialog, QMessageBox, QAbstractItemView,
     QListWidget, QListWidgetItem, QSplitter, QSystemTrayIcon, QMenu,
     QProgressBar, QStyle, QDialog, QScrollArea, QLineEdit, QSpinBox,
-    QHeaderView
+    QHeaderView, QCheckBox
 )
 
 from openpyxl import Workbook
@@ -30,14 +32,11 @@ import database as db
 from ocr_worker import OCRWorker
 from structurer import structure_text
 from formats import to_markdown, to_csv
+import settings
+from updater import check_for_update
 
 CURRENT_VERSION = "1.1.0"
 GITCODE_REPO_URL = "https://gitcode.com/cstslqq/friut-invoice"
-
-UPDATE_CHECK_URLS = [
-    "https://raw.gitcode.com/cstslqq/friut-invoice/raw/main/version.json",
-    "https://raw.gitcode.com/cstslqq/friut-invoice/raw/main/README.md",
-]
 
 BATCH_HEADERS = ["文件名", "发票号码/单号", "开票日期", "金额", "税号", "明细/备注", "其他字段"]
 
@@ -347,7 +346,6 @@ def build_arrow_icons():
 
         out = icon_dir / filename
         img.save(str(out), "PNG")
-        # QSS url 在 Windows 下统一使用正斜杠
         return out.as_posix()
 
     return {
@@ -362,11 +360,6 @@ def get_resource_path(relative_path):
     except Exception:
         base_path = os.path.abspath(".")
     return os.path.join(base_path, relative_path)
-
-
-def parse_version(v: str):
-    nums = re.findall(r"\d+", str(v))
-    return tuple(int(x) for x in nums[:4]) if nums else (0,)
 
 
 def parse_amount_sort_key(val):
@@ -424,40 +417,28 @@ class PreloadWorker(QObject):
         self.finished.emit()
 
 
-class UpdateCheckWorker(QObject):
-    update_available = Signal(str)
+class UpdateCheckThread(QThread):
+    """后台检查新版本；emit 结果后线程结束，由 finished → deleteLater 自动回收"""
+    update_available = Signal(str, str, str)  # (version, download_url, release_notes)
+
+    def __init__(self, current_version: str, parent=None):
+        super().__init__(parent)
+        self.current_version = current_version
 
     def run(self):
         try:
-            latest = None
-            for url in UPDATE_CHECK_URLS:
-                try:
-                    req = urllib.request.Request(
-                        url,
-                        headers={"User-Agent": f"FruitInvoice/{CURRENT_VERSION}"}
-                    )
-                    with urllib.request.urlopen(req, timeout=3) as resp:
-                        data = resp.read(65536).decode("utf-8", errors="ignore")
-                    if "version" in data and "{" in data:
-                        try:
-                            import json
-                            obj = json.loads(data)
-                            if isinstance(obj, dict) and obj.get("version"):
-                                latest = str(obj["version"])
-                                break
-                        except Exception:
-                            pass
-                    matches = re.findall(r"v?(\d+\.\d+\.\d+)", data)
-                    if matches:
-                        latest = max(matches, key=parse_version)
-                        break
-                except Exception:
-                    continue
-
-            if latest and parse_version(latest) > parse_version(CURRENT_VERSION):
-                self.update_available.emit(latest)
-        except Exception:
-            pass
+            print(f"[UpdateCheck] 线程启动，当前版本={self.current_version}")
+            info = check_for_update(self.current_version)
+            if info:
+                print(f"[UpdateCheck] 发现新版本 {info.version}，准备 emit 信号")
+                self.update_available.emit(
+                    info.version, info.download_url, info.release_notes
+                )
+                print("[UpdateCheck] 信号已 emit")
+            else:
+                print("[UpdateCheck] 无可用更新（远端版本 ≤ 当前，或网络/解析失败，静默）")
+        except Exception as e:
+            print(f"[UpdateCheck] 线程异常: {e!r}")
 
 
 class DropArea(QLabel):
@@ -516,7 +497,7 @@ class HelpDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("水果票据 - 使用说明")
-        self.resize(560, 460)
+        self.resize(600, 540)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
 
@@ -539,27 +520,73 @@ class HelpDialog(QDialog):
         • 浅红色高亮：与本地历史库中已识别过的发票号码重复（跨批次防重）；<br>
         • 历史记录保存在本地 <code>%AppData%/FruitInvoice/data.db</code>，可在“历史记录”面板搜索、清理、导出。</p>
 
-        <p><b>4. 为什么杀毒软件可能误报？</b><br>
+        <p><b>4. 自动更新与隐私</b><br>
+        启动后 2 秒内会静默 GET 一次公共仓库的 <code>version.json</code>，仅携带
+        <code>User-Agent: FruitInvoice/{CURRENT_VERSION}</code>，不包含任何用户数据；
+        超时/断网静默忽略，不弹窗。可在此处关闭自动检查。<br>
+        发现新版本时状态栏右下角会出现可点击链接；点击后打开浏览器前往下载页。</p>
+
+        <p><b>5. 为什么杀毒软件可能误报？</b><br>
         本软件使用 PyInstaller 打包，并内置 PaddleOCR 离线模型与大量 C++ 动态链接库（.dll），
         部分杀毒软件可能对未签名独立程序产生误报。本软件无任何恶意代码，可断网运行验证；
         如被拦截，请添加到信任区/白名单。</p>
 
-        <p><b>5. 离线隐私声明</b><br>
-        所有图片识别、结构化提取、历史记录均在您的电脑本地完成，不上传任何图片、文字或个人信息；
+        <p><b>6. 离线隐私声明</b><br>
+        所有图片识别、结构化提取、历史记录均在您的电脑本地完成，不上传任何图片、文字或个人信息；<br>
         除启动时静默检查版本更新外（仅 GET 公共仓库版本信息，不携带任何用户数据），软件无需联网。</p>
 
         <p style="color:#64748B;">项目地址：<a href="{GITCODE_REPO_URL}">{GITCODE_REPO_URL}</a></p>
         """)
-        layout.addWidget(text)
+        layout.addWidget(text, 1)
+
+        self.auto_update_checkbox = QCheckBox("启动时自动检查更新")
+        self.auto_update_checkbox.setChecked(settings.get("auto_check_update", True))
+        self.auto_update_checkbox.toggled.connect(self._on_auto_check_toggled)
+
+        self.btn_check_update = QPushButton("立即检查更新")
+        self.btn_check_update.clicked.connect(self._manual_check_update)
 
         btn_close = QPushButton("知道了")
         btn_close.setObjectName("PrimaryBtn")
         btn_close.clicked.connect(self.accept)
 
         bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        bottom.addWidget(self.auto_update_checkbox)
         bottom.addStretch()
+        bottom.addWidget(self.btn_check_update)
         bottom.addWidget(btn_close)
         layout.addLayout(bottom)
+
+    def _on_auto_check_toggled(self, checked: bool):
+        settings.set_value("auto_check_update", bool(checked))
+
+    def _manual_check_update(self):
+        self.btn_check_update.setEnabled(False)
+        self.btn_check_update.setText("检查中...")
+        QApplication.processEvents()
+        try:
+            info = check_for_update(CURRENT_VERSION)
+            if info:
+                ret = QMessageBox.question(
+                    self,
+                    "发现新版本",
+                    f"发现新版本 v{info.version}（当前 v{CURRENT_VERSION}）\n\n"
+                    f"{info.release_notes or '无更新说明'}\n\n"
+                    f"是否打开下载页面？",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.Yes,
+                )
+                if ret == QMessageBox.Yes:
+                    QDesktopServices.openUrl(QUrl(info.download_url))
+            else:
+                QMessageBox.information(
+                    self, "检查完成",
+                    f"当前已是最新版本 v{CURRENT_VERSION}",
+                )
+        finally:
+            self.btn_check_update.setEnabled(True)
+            self.btn_check_update.setText("立即检查更新")
 
 
 class HistoryDialog(QDialog):
@@ -808,8 +835,9 @@ class MainWindow(QMainWindow):
         self.init_ui()
         self.init_tray()
         self.init_hotkey()
+        self.init_update_ui()
         self.start_background_preload()
-        self.start_update_check()
+        self.schedule_update_check()
 
         if not self.db_enabled:
             self.statusBar().showMessage(
@@ -829,32 +857,81 @@ class MainWindow(QMainWindow):
 
         self.preload_thread.start()
 
+    # ================= v1.1.1 自动更新检测 =================
+    def init_update_ui(self):
+        """状态栏右侧永久更新提示 Label（初始隐藏，发现新版才显示）"""
+        self._latest_update_url = GITCODE_REPO_URL + "/releases"
+        self.update_label = QLabel("")
+        self.update_label.setVisible(False)
+        self.update_label.setStyleSheet(
+            "color: #2563EB; text-decoration: underline; padding: 0 6px;"
+        )
+        self.update_label.setCursor(Qt.PointingHandCursor)
+        self.update_label.mousePressEvent = self._on_update_label_clicked
+        self.statusBar().addPermanentWidget(self.update_label)
+
+    def _on_update_label_clicked(self, event):
+        QDesktopServices.openUrl(QUrl(self._latest_update_url))
+
+    def schedule_update_check(self):
+        """延迟 2 秒启动，避免阻塞首屏；使用显式 QTimer 保存到 self"""
+        auto = settings.get("auto_check_update", True)
+        print(f"[UpdateCheck] auto_check_update={auto}，settings 路径={settings.get_settings_path()}")
+        if not auto:
+            print("[UpdateCheck] 自动检查已在设置中关闭，跳过")
+            return
+        self._update_timer = QTimer(self)
+        self._update_timer.setSingleShot(True)
+        self._update_timer.setInterval(2000)
+        self._update_timer.timeout.connect(self.start_update_check)
+        self._update_timer.start()
+        print("[UpdateCheck] 已安排 2 秒后自动检查更新")
+
     def start_update_check(self):
-        self.update_thread = QThread(self)
-        self.update_worker = UpdateCheckWorker()
-        self.update_worker.moveToThread(self.update_thread)
-
-        self.update_thread.started.connect(self.update_worker.run)
-        self.update_worker.update_available.connect(self.on_update_available)
-        self.update_worker.update_available.connect(self.update_thread.quit)
-        self.update_worker.run = self._wrap_update_run(self.update_worker.run, self.update_thread)
-
+        self.update_thread = UpdateCheckThread(CURRENT_VERSION, self)
+        self.update_thread.update_available.connect(self.on_update_check_result)
+        self.update_thread.finished.connect(self.update_thread.deleteLater)
         self.update_thread.start()
 
-    def _wrap_update_run(self, orig_run, thread):
-        def wrapped():
-            try:
-                orig_run()
-            finally:
-                thread.quit()
-        return wrapped
+    def on_update_check_result(self, version, download_url, release_notes):
+        print(f"[UpdateCheck] 主线程收到更新信号：v{version}")
+        self._latest_update_url = download_url or (GITCODE_REPO_URL + "/releases")
 
-    def on_update_available(self, version):
-        self.statusBar().showMessage(
-            f"✨ 发现新版本 v{version}（当前 v{CURRENT_VERSION}），请前往 GitCode 下载更新",
-            15000
+        # 1) 状态栏右下角永久链接
+        self.update_label.setText(f"✨ 发现新版本 v{version}（当前 v{CURRENT_VERSION}）")
+        self.update_label.setToolTip(
+            f"点击前往下载\n{release_notes}" if release_notes else "点击前往下载"
+        )
+        self.update_label.setVisible(True)
+        self.update_label.show()   # 显式 show 兜底
+
+        # 2) 诊断打印：label 是否真显示、几何尺寸、statusBar 是否可见
+        sb = self.statusBar()
+        print(f"[UpdateCheck] statusBar visible={sb.isVisible()}, height={sb.height()}")
+        print(f"[UpdateCheck] label visible={self.update_label.isVisible()}, "
+              f"geometry={self.update_label.geometry().getRect()}, "
+              f"text={self.update_label.text()!r}")
+
+        # 3) 系统托盘通知 —— 用户一定能看到（不受窗口是否在最前影响）
+        try:
+            self.tray_icon.showMessage(
+                "✨ 发现新版本",
+                f"水果票据 v{version} 已发布（当前 v{CURRENT_VERSION}）\n"
+                f"点击状态栏右下角链接前往下载",
+                QSystemTrayIcon.Information,
+                6000,
+            )
+            print("[UpdateCheck] tray_icon.showMessage 已发送")
+        except Exception as e:
+            print(f"[UpdateCheck] tray_icon.showMessage 失败: {e!r}")
+
+        # 4) 状态栏中央临时消息（8 秒）
+        sb.showMessage(
+            f"✨ 发现新版本 v{version}（当前 v{CURRENT_VERSION}），点击右下角链接前往下载",
+            8000,
         )
 
+    # ================= 主界面 =================
     def init_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
@@ -1023,6 +1100,10 @@ class MainWindow(QMainWindow):
         self.paste_from_clipboard()
 
     def closeEvent(self, event):
+        # v1.1.1：等待更新检查线程结束，避免 QThread 销毁警告
+        t = getattr(self, "update_thread", None)
+        if t is not None and t.isRunning():
+            t.wait(3000)
         if self.tray_icon.isVisible():
             self.hide()
             self.tray_icon.showMessage(

@@ -1,14 +1,15 @@
 [Setup]
 ; 软件名称
 AppName=FruitInvoice
-AppVersion=1.0.0
+; v1.1.1：版本号同步更新
+AppVersion=1.1.1
 ; 默认安装目录
 DefaultDirName={autopf}\FruitInvoice
 ; 开始菜单组名
 DefaultGroupName=FruitInvoice
 OutputDir=installer_output
-; 最终生成的安装包名称
-OutputBaseFilename=FruitInvoice_Setup_v1.0.0
+; 最终生成的安装包名称（v1.1.1 同步）
+OutputBaseFilename=FruitInvoice_Setup_v1.1.1
 Compression=lzma2
 SolidCompression=yes
 ; 修复弃用警告，使用 x64compatible
