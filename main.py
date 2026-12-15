@@ -1,19 +1,26 @@
 import sys
 import os
+import re
 import ctypes
 import uuid
+import tempfile
+import urllib.request
 from ctypes import wintypes
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
-from PySide6.QtCore import Qt, QAbstractNativeEventFilter, QThread, QObject, Signal
-from PySide6.QtGui import QPixmap, QAction, QKeySequence, QGuiApplication, QIcon, QColor, QBrush
+from PySide6.QtCore import Qt, QAbstractNativeEventFilter, QThread, QObject, Signal, QPointF
+from PySide6.QtGui import (
+    QPixmap, QAction, QKeySequence, QGuiApplication, QIcon,
+    QColor, QBrush, QImage, QPainter, QPen
+)
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QTableWidget, QTableWidgetItem,
     QComboBox, QTextEdit, QFileDialog, QMessageBox, QAbstractItemView,
     QListWidget, QListWidgetItem, QSplitter, QSystemTrayIcon, QMenu,
-    QProgressBar, QStyle, QDialog, QScrollArea, QLineEdit, QSpinBox
+    QProgressBar, QStyle, QDialog, QScrollArea, QLineEdit, QSpinBox,
+    QHeaderView
 )
 
 from openpyxl import Workbook
@@ -24,12 +31,329 @@ from ocr_worker import OCRWorker
 from structurer import structure_text
 from formats import to_markdown, to_csv
 
+CURRENT_VERSION = "1.1.0"
+GITCODE_REPO_URL = "https://gitcode.com/cstslqq/friut-invoice"
+
+UPDATE_CHECK_URLS = [
+    "https://raw.gitcode.com/cstslqq/friut-invoice/raw/main/version.json",
+    "https://raw.gitcode.com/cstslqq/friut-invoice/raw/main/README.md",
+]
+
 BATCH_HEADERS = ["文件名", "发票号码/单号", "开票日期", "金额", "税号", "明细/备注", "其他字段"]
 
 WM_HOTKEY = 0x0312
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 VK_O = 0x4F
+
+# ================= 现代化 UI 样式 =================
+MODERN_QSS = """
+QWidget {
+    font-family: "Microsoft YaHei UI", "Segoe UI", "PingFang SC", sans-serif;
+    font-size: 13px;
+    color: #1F2937;
+}
+QMainWindow, QDialog {
+    background-color: #F3F5F8;
+}
+QLabel {
+    background: transparent;
+}
+QPushButton {
+    background-color: #FFFFFF;
+    border: 1px solid #D0D7DE;
+    border-radius: 7px;
+    padding: 6px 14px;
+    color: #1F2328;
+    font-weight: 500;
+    min-height: 22px;
+}
+QPushButton:hover {
+    background-color: #F3F4F6;
+    border-color: #B8C2CC;
+}
+QPushButton:pressed {
+    background-color: #E5E7EB;
+}
+QPushButton:disabled {
+    background-color: #F1F5F9;
+    color: #9CA3AF;
+    border-color: #E2E8F0;
+}
+QPushButton#PrimaryBtn {
+    background-color: #2563EB;
+    border: none;
+    color: white;
+    font-weight: 600;
+}
+QPushButton#PrimaryBtn:hover {
+    background-color: #1D4ED8;
+}
+QPushButton#PrimaryBtn:disabled {
+    background-color: #93C5FD;
+    color: #EFF6FF;
+}
+QPushButton#CopyBtn {
+    background-color: #10B981;
+    border: none;
+    color: white;
+    font-weight: 600;
+}
+QPushButton#CopyBtn:hover {
+    background-color: #059669;
+}
+QPushButton#CopyBtn:disabled {
+    background-color: #A7F3D0;
+    color: #ECFDF5;
+}
+QPushButton#ExportBtn {
+    background-color: #4F46E5;
+    border: none;
+    color: white;
+    font-weight: 600;
+}
+QPushButton#ExportBtn:hover {
+    background-color: #4338CA;
+}
+QPushButton#ExportBtn:disabled {
+    background-color: #C7D2FE;
+    color: #EEF2FF;
+}
+QPushButton#HelpBtn {
+    background-color: #EEF2F7;
+    border: 1px solid #CBD5E1;
+    border-radius: 15px;
+    min-width: 30px;
+    max-width: 30px;
+    min-height: 30px;
+    max-height: 30px;
+    padding: 0px;
+    font-weight: 700;
+    color: #334155;
+}
+QPushButton#HelpBtn:hover {
+    background-color: #E2E8F0;
+}
+
+/* ========== 下拉框统一现代化样式 ========== */
+QComboBox {
+    background-color: #FFFFFF;
+    border: 1px solid #D0D7DE;
+    border-radius: 7px;
+    padding: 6px 32px 6px 12px;
+    color: #1F2328;
+    min-height: 22px;
+    max-height: 22px;
+}
+QComboBox:hover {
+    border-color: #B8C2CC;
+    background-color: #F8FAFC;
+}
+QComboBox:focus {
+    border: 1px solid #2563EB;
+}
+QComboBox:disabled {
+    background-color: #F1F5F9;
+    color: #9CA3AF;
+    border-color: #E2E8F0;
+}
+QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 30px;
+    border: none;
+    border-left: 1px solid #E5E7EB;
+    border-top-right-radius: 7px;
+    border-bottom-right-radius: 7px;
+    background-color: transparent;
+}
+QComboBox::drop-down:hover {
+    background-color: #F1F5F9;
+}
+QComboBox::down-arrow {
+    image: url(__ARROW_DOWN__);
+    width: 12px;
+    height: 12px;
+}
+QComboBox QAbstractItemView {
+    background-color: #FFFFFF;
+    border: 1px solid #D0D7DE;
+    border-radius: 6px;
+    selection-background-color: #DBEAFE;
+    selection-color: #1E3A8A;
+    outline: 0;
+    padding: 4px;
+}
+QComboBox QAbstractItemView::item {
+    min-height: 28px;
+    padding: 4px 10px;
+}
+
+/* ========== SpinBox 统一现代样式 ========== */
+QSpinBox {
+    background-color: #FFFFFF;
+    border: 1px solid #D0D7DE;
+    border-radius: 7px;
+    padding: 6px 28px 6px 10px;
+    color: #1F2328;
+    min-height: 22px;
+    max-height: 22px;
+    selection-background-color: #DBEAFE;
+    selection-color: #1E3A8A;
+}
+QSpinBox:hover {
+    border-color: #B8C2CC;
+}
+QSpinBox:focus {
+    border: 1px solid #2563EB;
+}
+QSpinBox::up-button {
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 22px;
+    border-left: 1px solid #E5E7EB;
+    border-bottom: 1px solid #E5E7EB;
+    border-top-right-radius: 7px;
+    background-color: #F8FAFC;
+}
+QSpinBox::down-button {
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 22px;
+    border-left: 1px solid #E5E7EB;
+    border-bottom-right-radius: 7px;
+    background-color: #F8FAFC;
+}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover {
+    background-color: #E2E8F0;
+}
+QSpinBox::up-arrow {
+    image: url(__ARROW_UP__);
+    width: 10px;
+    height: 10px;
+}
+QSpinBox::down-arrow {
+    image: url(__ARROW_DOWN__);
+    width: 10px;
+    height: 10px;
+}
+
+QLineEdit {
+    background-color: #FFFFFF;
+    border: 1px solid #D0D7DE;
+    border-radius: 7px;
+    padding: 6px 10px;
+    min-height: 22px;
+    max-height: 22px;
+}
+QLineEdit:focus {
+    border: 1px solid #2563EB;
+}
+
+QMenu {
+    background-color: #FFFFFF;
+    border: 1px solid #D0D7DE;
+    border-radius: 6px;
+    padding: 4px;
+}
+QMenu::item {
+    padding: 6px 20px;
+    border-radius: 4px;
+}
+QMenu::item:selected {
+    background-color: #DBEAFE;
+    color: #1E3A8A;
+}
+
+QTableWidget {
+    background-color: #FFFFFF;
+    alternate-background-color: #F8FAFC;
+    gridline-color: #E5E7EB;
+    border: 1px solid #E2E8F0;
+    border-radius: 8px;
+    selection-background-color: #DBEAFE;
+    selection-color: #1E3A8A;
+    outline: 0;
+}
+QHeaderView::section {
+    background-color: #EEF2F7;
+    color: #374151;
+    font-weight: 600;
+    padding: 8px 10px;
+    border: none;
+    border-bottom: 1px solid #D0D7DE;
+}
+QListWidget, QTextEdit {
+    background-color: #FFFFFF;
+    border: 1px solid #D0D7DE;
+    border-radius: 7px;
+    padding: 5px 8px;
+}
+QListWidget:focus, QTextEdit:focus {
+    border: 1px solid #2563EB;
+}
+QListWidget::item {
+    padding: 6px 8px;
+    border-radius: 4px;
+}
+QListWidget::item:selected {
+    background-color: #DBEAFE;
+    color: #1E3A8A;
+}
+QProgressBar {
+    border: 1px solid #D0D7DE;
+    border-radius: 8px;
+    background-color: #E5E7EB;
+    height: 18px;
+    text-align: center;
+}
+QProgressBar::chunk {
+    background-color: #3B82F6;
+    border-radius: 7px;
+}
+QSplitter::handle {
+    background-color: #E2E8F0;
+    width: 6px;
+}
+QStatusBar {
+    background-color: #EEF2F7;
+    border-top: 1px solid #D0D7DE;
+}
+"""
+
+
+def build_arrow_icons():
+    """运行时生成抗锯齿箭头 PNG，避免 QSS 不支持 CSS 三角形导致出现小黑块"""
+    icon_dir = Path(tempfile.gettempdir()) / "fruitinvoice_ui_icons"
+    icon_dir.mkdir(parents=True, exist_ok=True)
+
+    def draw_chevron(filename, pointing_down=True, color="#475569", size=24):
+        img = QImage(size, size, QImage.Format_ARGB32)
+        img.fill(Qt.transparent)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        pen = QPen(QColor(color))
+        pen.setWidthF(2.2)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        if pointing_down:
+            p.drawLine(QPointF(6, 9), QPointF(12, 15))
+            p.drawLine(QPointF(12, 15), QPointF(18, 9))
+        else:
+            p.drawLine(QPointF(6, 15), QPointF(12, 9))
+            p.drawLine(QPointF(12, 9), QPointF(18, 15))
+        p.end()
+
+        out = icon_dir / filename
+        img.save(str(out), "PNG")
+        # QSS url 在 Windows 下统一使用正斜杠
+        return out.as_posix()
+
+    return {
+        "down": draw_chevron("arrow_down.png", pointing_down=True),
+        "up": draw_chevron("arrow_up.png", pointing_down=False),
+    }
 
 
 def get_resource_path(relative_path):
@@ -38,6 +362,39 @@ def get_resource_path(relative_path):
     except Exception:
         base_path = os.path.abspath(".")
     return os.path.join(base_path, relative_path)
+
+
+def parse_version(v: str):
+    nums = re.findall(r"\d+", str(v))
+    return tuple(int(x) for x in nums[:4]) if nums else (0,)
+
+
+def parse_amount_sort_key(val):
+    s = str(val).replace(",", "").replace("¥", "").replace("￥", "").strip()
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    return float(m.group(0)) if m else -1e18
+
+
+def parse_date_sort_key(val):
+    s = str(val).strip()
+    m = re.search(r"(\d{4})[-年/.](\d{1,2})[-月/.](\d{1,2})", s)
+    if m:
+        return f"{int(m.group(1)):04d}{int(m.group(2)):02d}{int(m.group(3)):02d}"
+    return s
+
+
+class SortableTableWidgetItem(QTableWidgetItem):
+    def __init__(self, text, sort_key=None):
+        super().__init__(text)
+        self._sort_key = sort_key if sort_key is not None else str(text)
+
+    def __lt__(self, other):
+        if isinstance(other, SortableTableWidgetItem):
+            try:
+                return self._sort_key < other._sort_key
+            except TypeError:
+                return str(self._sort_key) < str(other._sort_key)
+        return super().__lt__(other)
 
 
 class HotkeyFilter(QAbstractNativeEventFilter):
@@ -67,19 +424,73 @@ class PreloadWorker(QObject):
         self.finished.emit()
 
 
+class UpdateCheckWorker(QObject):
+    update_available = Signal(str)
+
+    def run(self):
+        try:
+            latest = None
+            for url in UPDATE_CHECK_URLS:
+                try:
+                    req = urllib.request.Request(
+                        url,
+                        headers={"User-Agent": f"FruitInvoice/{CURRENT_VERSION}"}
+                    )
+                    with urllib.request.urlopen(req, timeout=3) as resp:
+                        data = resp.read(65536).decode("utf-8", errors="ignore")
+                    if "version" in data and "{" in data:
+                        try:
+                            import json
+                            obj = json.loads(data)
+                            if isinstance(obj, dict) and obj.get("version"):
+                                latest = str(obj["version"])
+                                break
+                        except Exception:
+                            pass
+                    matches = re.findall(r"v?(\d+\.\d+\.\d+)", data)
+                    if matches:
+                        latest = max(matches, key=parse_version)
+                        break
+                except Exception:
+                    continue
+
+            if latest and parse_version(latest) > parse_version(CURRENT_VERSION):
+                self.update_available.emit(latest)
+        except Exception:
+            pass
+
+
 class DropArea(QLabel):
     def __init__(self, on_images):
         super().__init__("拖入一张或多张图片，或点击此处选择文件\n(支持批量发票)")
         self.setAlignment(Qt.AlignCenter)
         self.setAcceptDrops(True)
         self.on_images = on_images
-        self.setStyleSheet("border: 2px dashed #aaa; padding: 20px; color: #666; font-size: 14px;")
+        self.setMinimumHeight(140)
+        self.setStyleSheet(
+            "border: 2px dashed #B8C2CC; border-radius: 10px; "
+            "background-color: #FFFFFF; color: #64748B; font-size: 14px; padding: 20px;"
+        )
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls() or e.mimeData().hasImage():
+            self.setStyleSheet(
+                "border: 2px dashed #2563EB; border-radius: 10px; "
+                "background-color: #EFF6FF; color: #1D4ED8; font-size: 14px; padding: 20px;"
+            )
             e.acceptProposedAction()
 
+    def dragLeaveEvent(self, e):
+        self.setStyleSheet(
+            "border: 2px dashed #B8C2CC; border-radius: 10px; "
+            "background-color: #FFFFFF; color: #64748B; font-size: 14px; padding: 20px;"
+        )
+
     def dropEvent(self, e):
+        self.setStyleSheet(
+            "border: 2px dashed #B8C2CC; border-radius: 10px; "
+            "background-color: #FFFFFF; color: #64748B; font-size: 14px; padding: 20px;"
+        )
         paths = []
         if e.mimeData().hasImage():
             self.on_images(["clipboard"])
@@ -101,19 +512,72 @@ class DropArea(QLabel):
                 self.on_images(paths)
 
 
+class HelpDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("水果票据 - 使用说明")
+        self.resize(560, 460)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+
+        text = QTextEdit()
+        text.setReadOnly(True)
+        text.setHtml(f"""
+        <h2 style="color:#1F2937;">🍎 水果票据 v{CURRENT_VERSION} 使用说明</h2>
+        <p><b>1. 快速截图与识别</b><br>
+        • 使用系统截图快捷键 <code>Win + Shift + S</code> 框选发票后，回到本软件按 <code>Ctrl + V</code> 粘贴；<br>
+        • 或直接拖拽本地图片/文件夹中的多张图片到左侧区域；<br>
+        • 全局快捷键 <code>Ctrl + Shift + O</code> 可随时呼出窗口并读取剪贴板截图。</p>
+
+        <p><b>2. 批量识别与导出</b><br>
+        • 拖入多张图片后点击“开始批量识别”，进度条会显示引擎加载及识别进度；<br>
+        • 识别完成后可一键复制为 CSV / Markdown / 纯文本，或直接“导出为 Excel”；<br>
+        • 表格支持点击表头排序；除文件名外，双击单元格可直接修改错误内容，修改后再导出。</p>
+
+        <p><b>3. 重复发票预警</b><br>
+        • 黄色高亮：当前批次内发票号码重复；<br>
+        • 浅红色高亮：与本地历史库中已识别过的发票号码重复（跨批次防重）；<br>
+        • 历史记录保存在本地 <code>%AppData%/FruitInvoice/data.db</code>，可在“历史记录”面板搜索、清理、导出。</p>
+
+        <p><b>4. 为什么杀毒软件可能误报？</b><br>
+        本软件使用 PyInstaller 打包，并内置 PaddleOCR 离线模型与大量 C++ 动态链接库（.dll），
+        部分杀毒软件可能对未签名独立程序产生误报。本软件无任何恶意代码，可断网运行验证；
+        如被拦截，请添加到信任区/白名单。</p>
+
+        <p><b>5. 离线隐私声明</b><br>
+        所有图片识别、结构化提取、历史记录均在您的电脑本地完成，不上传任何图片、文字或个人信息；
+        除启动时静默检查版本更新外（仅 GET 公共仓库版本信息，不携带任何用户数据），软件无需联网。</p>
+
+        <p style="color:#64748B;">项目地址：<a href="{GITCODE_REPO_URL}">{GITCODE_REPO_URL}</a></p>
+        """)
+        layout.addWidget(text)
+
+        btn_close = QPushButton("知道了")
+        btn_close.setObjectName("PrimaryBtn")
+        btn_close.clicked.connect(self.accept)
+
+        bottom = QHBoxLayout()
+        bottom.addStretch()
+        bottom.addWidget(btn_close)
+        layout.addLayout(bottom)
+
+
 class HistoryDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("历史识别台账")
-        self.resize(1050, 650)
+        self.resize(1080, 660)
         self.records = []
         self.init_ui()
         self.load_data()
 
     def init_ui(self):
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
 
         search_bar = QHBoxLayout()
+        search_bar.setSpacing(8)
         self.inp_no = QLineEdit()
         self.inp_no.setPlaceholderText("发票号码/单号")
         self.inp_date = QLineEdit()
@@ -143,18 +607,23 @@ class HistoryDialog(QDialog):
         self.headers = ["ID", "识别时间", "发票号码", "开票日期", "金额", "税号", "明细/备注", "文件名"]
         self.table.setColumnCount(len(self.headers))
         self.table.setHorizontalHeaderLabels(self.headers)
+        self.table.horizontalHeader().setStretchLastSection(True)
         layout.addWidget(self.table, 1)
 
         self.lbl_count = QLabel("")
         layout.addWidget(self.lbl_count)
 
         bottom_bar = QHBoxLayout()
+        bottom_bar.setSpacing(8)
         btn_export = QPushButton("导出当前结果为 Excel")
+        btn_export.setObjectName("ExportBtn")
         btn_export.clicked.connect(self.export_excel)
 
         self.spin_days = QSpinBox()
         self.spin_days.setRange(1, 3650)
         self.spin_days.setValue(90)
+        self.spin_days.setFixedWidth(86)
+
         btn_clean = QPushButton("清理早于 N 天")
         btn_clean.clicked.connect(self.cleanup_days)
 
@@ -210,7 +679,9 @@ class HistoryDialog(QDialog):
         if self.table.columnWidth(detail_col) > 260:
             self.table.setColumnWidth(detail_col, 260)
         total = db.get_count()
-        self.lbl_count.setText(f"当前查询显示 {len(self.records)} 条（最多显示前 2000 条），数据库总记录数：{total}")
+        self.lbl_count.setText(
+            f"当前查询显示 {len(self.records)} 条（最多显示前 2000 条），数据库总记录数：{total}"
+        )
 
     def export_excel(self):
         if not self.records:
@@ -225,7 +696,10 @@ class HistoryDialog(QDialog):
             wb = Workbook()
             ws = wb.active
             ws.title = "历史台账"
-            export_headers = ["ID", "识别时间", "发票号码", "开票日期", "金额", "税号", "明细/备注", "文件名", "图片路径"]
+            export_headers = [
+                "ID", "识别时间", "发票号码", "开票日期", "金额",
+                "税号", "明细/备注", "文件名", "图片路径"
+            ]
             ws.append(export_headers)
 
             header_fill = PatternFill(start_color="4F81BD", end_color="4F81BD", fill_type="solid")
@@ -280,7 +754,9 @@ class HistoryDialog(QDialog):
         if not rows:
             QMessageBox.information(self, "提示", "请先选中要删除的行")
             return
-        if QMessageBox.question(self, "确认删除", f"确定删除选中的 {len(rows)} 条记录吗？") != QMessageBox.Yes:
+        if QMessageBox.question(
+            self, "确认删除", f"确定删除选中的 {len(rows)} 条记录吗？"
+        ) != QMessageBox.Yes:
             return
         ids = []
         for r in rows:
@@ -308,8 +784,8 @@ class HistoryDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("水果票据 - 批量版 (Fruit Invoice)")
-        self.resize(1150, 800)
+        self.setWindowTitle(f"水果票据 - 批量版 (Fruit Invoice v{CURRENT_VERSION})")
+        self.resize(1180, 820)
 
         self.image_queue = []
         self.batch_results = []
@@ -321,7 +797,6 @@ class MainWindow(QMainWindow):
         self.total_tasks = 0
         self.completed_tasks = 0
 
-        # 初始化本地数据库：失败时自动降级，不退出软件
         self.db_enabled = False
         try:
             db.init_db()
@@ -334,6 +809,7 @@ class MainWindow(QMainWindow):
         self.init_tray()
         self.init_hotkey()
         self.start_background_preload()
+        self.start_update_check()
 
         if not self.db_enabled:
             self.statusBar().showMessage(
@@ -353,23 +829,61 @@ class MainWindow(QMainWindow):
 
         self.preload_thread.start()
 
+    def start_update_check(self):
+        self.update_thread = QThread(self)
+        self.update_worker = UpdateCheckWorker()
+        self.update_worker.moveToThread(self.update_thread)
+
+        self.update_thread.started.connect(self.update_worker.run)
+        self.update_worker.update_available.connect(self.on_update_available)
+        self.update_worker.update_available.connect(self.update_thread.quit)
+        self.update_worker.run = self._wrap_update_run(self.update_worker.run, self.update_thread)
+
+        self.update_thread.start()
+
+    def _wrap_update_run(self, orig_run, thread):
+        def wrapped():
+            try:
+                orig_run()
+            finally:
+                thread.quit()
+        return wrapped
+
+    def on_update_available(self, version):
+        self.statusBar().showMessage(
+            f"✨ 发现新版本 v{version}（当前 v{CURRENT_VERSION}），请前往 GitCode 下载更新",
+            15000
+        )
+
     def init_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
+        root.setContentsMargins(16, 16, 16, 12)
+        root.setSpacing(12)
 
         bar = QHBoxLayout()
+        bar.setSpacing(8)
+
         self.btn_paste = QPushButton("粘贴截图")
         self.btn_paste.clicked.connect(self.paste_from_clipboard)
         self.btn_load = QPushButton("添加图片")
         self.btn_load.clicked.connect(self.load_files)
         self.btn_clear = QPushButton("清空列表")
         self.btn_clear.clicked.connect(self.clear_all)
+
         self.btn_ocr = QPushButton("开始批量识别")
+        self.btn_ocr.setObjectName("PrimaryBtn")
         self.btn_ocr.clicked.connect(self.start_batch_ocr)
         self.btn_ocr.setEnabled(False)
+
         self.btn_history = QPushButton("历史记录")
         self.btn_history.clicked.connect(self.open_history)
+
+        self.btn_help = QPushButton("?")
+        self.btn_help.setObjectName("HelpBtn")
+        self.btn_help.setToolTip("使用说明")
+        self.btn_help.clicked.connect(self.open_help)
 
         bar.addWidget(self.btn_paste)
         bar.addWidget(self.btn_load)
@@ -377,9 +891,12 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.btn_ocr)
         bar.addStretch()
         bar.addWidget(self.btn_history)
+        bar.addWidget(self.btn_help)
         root.addLayout(bar)
 
         progress_layout = QHBoxLayout()
+        progress_layout.setSpacing(10)
+
         self.lbl_status = QLabel("")
         self.lbl_status.setVisible(False)
 
@@ -397,6 +914,7 @@ class MainWindow(QMainWindow):
         left_widget = QWidget()
         left_layout = QVBoxLayout(left_widget)
         left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(8)
 
         self.drop = DropArea(self.add_images_to_queue)
         left_layout.addWidget(self.drop, 1)
@@ -415,21 +933,29 @@ class MainWindow(QMainWindow):
         right_widget = QWidget()
         right_layout = QVBoxLayout(right_widget)
         right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(8)
 
         out_bar = QHBoxLayout()
+        out_bar.setSpacing(8)
+        out_bar.setAlignment(Qt.AlignVCenter)
+
+        self.lbl_fmt = QLabel("导出格式：")
         self.fmt = QComboBox()
         self.fmt.addItems(["CSV (Excel友好)", "Markdown 表格", "纯文本"])
+        self.fmt.setMinimumWidth(160)
         self.fmt.currentIndexChanged.connect(self.refresh_preview)
 
         self.btn_copy = QPushButton("一键复制结果")
+        self.btn_copy.setObjectName("CopyBtn")
         self.btn_copy.clicked.connect(self.copy_result)
         self.btn_copy.setEnabled(False)
 
         self.btn_export = QPushButton("导出为 Excel")
+        self.btn_export.setObjectName("ExportBtn")
         self.btn_export.clicked.connect(self.export_to_excel)
         self.btn_export.setEnabled(False)
 
-        out_bar.addWidget(QLabel("导出格式："))
+        out_bar.addWidget(self.lbl_fmt)
         out_bar.addWidget(self.fmt)
         out_bar.addStretch()
         out_bar.addWidget(self.btn_export)
@@ -437,9 +963,18 @@ class MainWindow(QMainWindow):
         right_layout.addLayout(out_bar)
 
         self.table = QTableWidget()
-        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(
+            QAbstractItemView.DoubleClicked
+            | QAbstractItemView.EditKeyPressed
+            | QAbstractItemView.SelectedClicked
+        )
+        self.table.setSortingEnabled(True)
+        self.table.horizontalHeader().setSortIndicator(-1, Qt.AscendingOrder)
+        self.table.horizontalHeader().setSectionsClickable(True)
         self.table.itemDoubleClicked.connect(self.show_original_image)
+        self.table.itemChanged.connect(self.on_item_changed)
         right_layout.addWidget(self.table, 1)
 
         self.text_preview = QTextEdit()
@@ -448,7 +983,7 @@ class MainWindow(QMainWindow):
         right_layout.addWidget(self.text_preview, 1)
 
         splitter.addWidget(right_widget)
-        splitter.setSizes([300, 850])
+        splitter.setSizes([310, 870])
         root.addWidget(splitter, 1)
 
         paste_act = QAction(self)
@@ -499,6 +1034,10 @@ class MainWindow(QMainWindow):
             event.ignore()
         else:
             event.accept()
+
+    def open_help(self):
+        dlg = HelpDialog(self)
+        dlg.exec()
 
     def open_history(self):
         if not self.db_enabled:
@@ -591,9 +1130,14 @@ class MainWindow(QMainWindow):
         self.processed_invoices.clear()
         self.list_queue.clearSelection()
 
+        self.table.blockSignals(True)
+        self.table.setSortingEnabled(False)
         self.table.setColumnCount(len(BATCH_HEADERS))
         self.table.setHorizontalHeaderLabels(BATCH_HEADERS)
         self.table.setRowCount(0)
+        self.table.setSortingEnabled(True)
+        self.table.horizontalHeader().setSortIndicator(-1, Qt.AscendingOrder)
+        self.table.blockSignals(False)
 
         self.total_tasks = len(self.image_queue)
         self.completed_tasks = 0
@@ -601,11 +1145,11 @@ class MainWindow(QMainWindow):
         if OCRWorker._ocr_instance is None:
             self.progress_bar.setRange(0, 0)
             self.lbl_status.setText("⚡ 引擎正在加载中，请耐心等待...")
-            self.lbl_status.setStyleSheet("color: #E67E22; font-weight: bold; font-size: 13px;")
+            self.lbl_status.setStyleSheet("color: #D97706; font-weight: bold; font-size: 13px;")
         else:
             self.progress_bar.setRange(0, self.total_tasks)
             self.lbl_status.setText(f"正在识别 0 / {self.total_tasks} ...")
-            self.lbl_status.setStyleSheet("color: #3498DB; font-weight: bold; font-size: 13px;")
+            self.lbl_status.setStyleSheet("color: #2563EB; font-weight: bold; font-size: 13px;")
 
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(True)
@@ -664,7 +1208,6 @@ class MainWindow(QMainWindow):
                                 f"⚠️ 发现历史重复报销发票：{clean_no}", 5000
                             )
 
-        # 写入历史库（数据库不可用时自动跳过，不影响主流程）
         if self.db_enabled:
             try:
                 db.insert_invoice(
@@ -688,7 +1231,7 @@ class MainWindow(QMainWindow):
 
         if self.progress_bar.maximum() == 0:
             self.progress_bar.setRange(0, self.total_tasks)
-            self.lbl_status.setStyleSheet("color: #3498DB; font-weight: bold; font-size: 13px;")
+            self.lbl_status.setStyleSheet("color: #2563EB; font-weight: bold; font-size: 13px;")
             self.statusBar().showMessage("AI 引擎加载完毕，正在高速识别...")
 
         self.lbl_status.setText(f"正在识别 {self.completed_tasks} / {self.total_tasks} ...")
@@ -712,7 +1255,7 @@ class MainWindow(QMainWindow):
 
         if self.progress_bar.maximum() == 0:
             self.progress_bar.setRange(0, self.total_tasks)
-            self.lbl_status.setStyleSheet("color: #3498DB; font-weight: bold; font-size: 13px;")
+            self.lbl_status.setStyleSheet("color: #2563EB; font-weight: bold; font-size: 13px;")
 
         self.lbl_status.setText(f"正在识别 {self.completed_tasks} / {self.total_tasks} ...")
         self.progress_bar.setValue(self.completed_tasks)
@@ -741,9 +1284,9 @@ class MainWindow(QMainWindow):
         if hist_dups > 0 or batch_dups > 0:
             parts = []
             if hist_dups > 0:
-                parts.append(f"{hist_dups} 张历史重复报销发票（红色高亮）")
+                parts.append(f"{hist_dups} 张历史重复报销发票（浅红色高亮）")
             if batch_dups > 0:
-                parts.append(f"{batch_dups} 张本次批次内重复发票（黄色高亮）")
+                parts.append(f"{batch_dups} 张本次批次内重复发票（浅黄色高亮）")
             QMessageBox.warning(
                 self,
                 "重复发票警告",
@@ -757,10 +1300,21 @@ class MainWindow(QMainWindow):
         self.table.setVisible(True)
         self.text_preview.setVisible(False)
 
+        self.table.blockSignals(True)
+        self.table.setSortingEnabled(False)
+        self.table.clearContents()
+        self.table.setColumnCount(len(BATCH_HEADERS))
+        self.table.setHorizontalHeaderLabels(BATCH_HEADERS)
         self.table.setRowCount(len(self.batch_results))
-        for i, (row, is_low_conf, is_duplicate, is_hist_dup, img_path) in enumerate(self.batch_results):
+
+        for row_idx, (row, is_low_conf, is_duplicate, is_hist_dup, img_path) in enumerate(self.batch_results):
             for j, cell in enumerate(row):
-                item = QTableWidgetItem(str(cell))
+                if BATCH_HEADERS[j] == "金额":
+                    item = SortableTableWidgetItem(str(cell), parse_amount_sort_key(cell))
+                elif BATCH_HEADERS[j] == "开票日期":
+                    item = SortableTableWidgetItem(str(cell), parse_date_sort_key(cell))
+                else:
+                    item = SortableTableWidgetItem(str(cell), str(cell))
 
                 if is_hist_dup:
                     item.setBackground(QBrush(QColor("#FFCCCC")))
@@ -778,16 +1332,41 @@ class MainWindow(QMainWindow):
 
                 if j == 0:
                     item.setData(Qt.UserRole, img_path)
+                    item.setFlags(item.flags() & ~Qt.ItemIsEditable)
 
-                self.table.setItem(i, j, item)
+                item.setData(Qt.UserRole + 1, row_idx)
+                item.setData(Qt.UserRole + 2, j)
+                self.table.setItem(row_idx, j, item)
 
         self.table.resizeColumnsToContents()
         detail_col_idx = BATCH_HEADERS.index("明细/备注")
         if self.table.columnWidth(detail_col_idx) > 250:
             self.table.setColumnWidth(detail_col_idx, 250)
 
+        self.table.setSortingEnabled(True)
+        self.table.horizontalHeader().setSortIndicator(-1, Qt.AscendingOrder)
+        self.table.blockSignals(False)
+
         self.btn_copy.setEnabled(True)
         self.btn_export.setEnabled(True)
+
+    def on_item_changed(self, item):
+        col = item.column()
+        idx = item.data(Qt.UserRole + 1)
+        if idx is None or not (0 <= idx < len(self.batch_results)):
+            return
+        row_tuple = self.batch_results[idx]
+        row_data = list(row_tuple[0])
+        if col < len(row_data):
+            row_data[col] = item.text().strip()
+        self.batch_results[idx] = (
+            row_data,
+            row_tuple[1],
+            row_tuple[2],
+            row_tuple[3],
+            row_tuple[4],
+        )
+        self.statusBar().showMessage("已手动修改单元格内容，复制/导出将使用修改后的值", 3000)
 
     def copy_result(self):
         import pyperclip
@@ -879,6 +1458,7 @@ class MainWindow(QMainWindow):
         dialog.resize(800, 600)
 
         layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(12, 12, 12, 12)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
 
@@ -897,6 +1477,18 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+
+    # 统一 Fusion 风格，避免 Windows 原生主题覆盖 QSS
+    app.setStyle("Fusion")
+
+    # 生成干净的小箭头 PNG，替换 QSS 中占位符
+    arrow_urls = build_arrow_icons()
+    qss = (
+        MODERN_QSS
+        .replace("__ARROW_DOWN__", arrow_urls["down"])
+        .replace("__ARROW_UP__", arrow_urls["up"])
+    )
+    app.setStyleSheet(qss)
 
     icon_path = get_resource_path("app.ico")
     if os.path.exists(icon_path):
