@@ -2,21 +2,34 @@
 import os
 from PyInstaller.utils.hooks import collect_all
 
-# 初始化打包列表
+# ========== 静态资源 ==========
 datas = [
     ('models/det', 'models/det'),
     ('models/rec', 'models/rec'),
     ('models/cls', 'models/cls'),
-    ('app.ico', '.'),  # 把图标打包到根目录
-]
-binaries = []
-hiddenimports = [
-    'paddleocr', 'paddle', 'pyclipper', 'shapely', 'pypinyin', 
-    'imghdr', 'skimage', 'lmdb', 'numpy',
-    'scipy.special._cdflib'  # 修复 scipy 缺少 _cdflib 的报错
+    ('app.ico', '.'),          # 图标打到根目录
+    ('version.json', '.'),     # v1.1.1 新增：本地版本清单（离线兜底）
 ]
 
-# 核心修复：强制收集所有大库
+binaries = []
+hiddenimports = [
+    'paddleocr', 'paddle', 'pyclipper', 'shapely', 'pypinyin',
+    'imghdr', 'skimage', 'lmdb', 'numpy',
+    'scipy.special._cdflib',  # 修复 scipy 缺少 _cdflib 的报错
+
+    # ===== v1.1.1 新增：本项目模块 =====
+    'settings',
+    'updater',
+
+    # ===== v1.1.1 新增：openpyxl 导出 Excel =====
+    'openpyxl',
+    'openpyxl.cell._writer',
+    'openpyxl.styles',
+    'openpyxl.utils',
+    'openpyxl.workbook',
+]
+
+# ========== 核心修复：强制收集所有大库 ==========
 tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('paddleocr')
 datas += tmp_datas
 binaries += tmp_binaries
@@ -30,7 +43,7 @@ for src, dest in tmp_binaries:
     filename = os.path.basename(src).lower()
     if ('paddle' in src and 'libs' in src):
         if any(gpu_keyword in filename for gpu_keyword in ['cuda', 'cudnn', 'cublas', 'curand', 'nvrtc']):
-            continue # 跳过 GPU 库
+            continue  # 跳过 GPU 库
     binaries.append((src, dest))
 
 tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('skimage')
@@ -57,15 +70,15 @@ a = Analysis(
         'matplotlib', 'pandas', 'sklearn',
         'IPython', 'jupyter', 'notebook', 'tkinter',
         'modelscope', 'pytest', 'sphinx',
-        
+
         # 剔除完全没用到的第三方库
         'pymupdf', 'fitz', 'lxml', 'Cython', 'docx', 'chardet',
-        
+
         # PySide6 深度瘦身
-        'PySide6.QtWebEngineCore', 
+        'PySide6.QtWebEngineCore',
         'PySide6.QtWebEngineWidgets',
         'PySide6.QtWebChannel',
-        'PySide6.Qt3DCore', 
+        'PySide6.Qt3DCore',
         'PySide6.QtMultimedia',
         'PySide6.QtMultimediaWidgets',
         'PySide6.QtNetwork',
@@ -79,9 +92,9 @@ a = Analysis(
         'PySide6.QtTest',
         'PySide6.QtCharts',
         'PySide6.QtDataVisualization',
-        'PySide6.translations',    
+        'PySide6.translations',
         'PySide6.QtTranslations',
-        
+
         # 【千万别在这里写 'paddle', 'paddleocr', 'skimage', 'numpy'】
     ],
     win_no_prefer_redirects=False,
