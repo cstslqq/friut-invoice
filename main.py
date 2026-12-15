@@ -35,7 +35,7 @@ from formats import to_markdown, to_csv
 import settings
 from updater import check_for_update
 
-CURRENT_VERSION = "1.1.0"
+CURRENT_VERSION = "1.1.1"
 GITCODE_REPO_URL = "https://gitcode.com/cstslqq/friut-invoice"
 
 BATCH_HEADERS = ["文件名", "发票号码/单号", "开票日期", "金额", "税号", "明细/备注", "其他字段"]
