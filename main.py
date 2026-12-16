@@ -7,6 +7,7 @@ import tempfile
 from ctypes import wintypes
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 from PySide6.QtCore import (
     Qt, QAbstractNativeEventFilter, QThread, QObject, Signal, QPointF,
@@ -34,11 +35,17 @@ from structurer import structure_text
 from formats import to_markdown, to_csv
 import settings
 from updater import check_for_update
+from pdf_worker import PDFWorker
 
-CURRENT_VERSION = "1.1.1"
+CURRENT_VERSION = "1.2.0"
 GITCODE_REPO_URL = "https://gitcode.com/cstslqq/friut-invoice"
 
 BATCH_HEADERS = ["文件名", "发票号码/单号", "开票日期", "金额", "税号", "明细/备注", "其他字段"]
+
+IMAGE_EXTS = ['.png', '.jpg', '.jpeg', '.bmp', '.tiff', '.tif']
+PDF_EXTS = ['.pdf']
+ALL_EXTS = IMAGE_EXTS + PDF_EXTS
+FILE_DIALOG_FILTER = "发票文件 (*.png *.jpg *.jpeg *.bmp *.tiff *.tif *.pdf)"
 
 WM_HOTKEY = 0x0312
 MOD_CONTROL = 0x0002
@@ -443,7 +450,7 @@ class UpdateCheckThread(QThread):
 
 class DropArea(QLabel):
     def __init__(self, on_images):
-        super().__init__("拖入一张或多张图片，或点击此处选择文件\n(支持批量发票)")
+        super().__init__("拖入一张或多张图片 / PDF，或点击此处选择文件\n(支持批量发票，PDF 需含文本层)")
         self.setAlignment(Qt.AlignCenter)
         self.setAcceptDrops(True)
         self.on_images = on_images
@@ -479,7 +486,7 @@ class DropArea(QLabel):
             for url in e.mimeData().urls():
                 if url.isLocalFile():
                     ext = os.path.splitext(url.toLocalFile())[1].lower()
-                    if ext in ['.png', '.jpg', '.jpeg', '.bmp', '.tiff']:
+                    if ext in ALL_EXTS:
                         paths.append(url.toLocalFile())
             if paths:
                 self.on_images(paths)
@@ -487,7 +494,7 @@ class DropArea(QLabel):
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
             paths, _ = QFileDialog.getOpenFileNames(
-                self, "选择图片(可多选)", "", "Images (*.png *.jpg *.jpeg *.bmp *.tiff)"
+                self, "选择文件(可多选)", "", FILE_DIALOG_FILTER
             )
             if paths:
                 self.on_images(paths)
@@ -497,7 +504,7 @@ class HelpDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("水果票据 - 使用说明")
-        self.resize(600, 540)
+        self.resize(620, 600)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
 
@@ -505,35 +512,50 @@ class HelpDialog(QDialog):
         text.setReadOnly(True)
         text.setHtml(f"""
         <h2 style="color:#1F2937;">🍎 水果票据 v{CURRENT_VERSION} 使用说明</h2>
+
         <p><b>1. 快速截图与识别</b><br>
         • 使用系统截图快捷键 <code>Win + Shift + S</code> 框选发票后，回到本软件按 <code>Ctrl + V</code> 粘贴；<br>
-        • 或直接拖拽本地图片/文件夹中的多张图片到左侧区域；<br>
+        • 或直接拖拽本地图片 / PDF 到左侧区域；<br>
         • 全局快捷键 <code>Ctrl + Shift + O</code> 可随时呼出窗口并读取剪贴板截图。</p>
 
-        <p><b>2. 批量识别与导出</b><br>
-        • 拖入多张图片后点击“开始批量识别”，进度条会显示引擎加载及识别进度；<br>
-        • 识别完成后可一键复制为 CSV / Markdown / 纯文本，或直接“导出为 Excel”；<br>
-        • 表格支持点击表头排序；除文件名外，双击单元格可直接修改错误内容，修改后再导出。</p>
+        <p><b>2. PDF 电子发票直读（v1.2.0 新增）</b><br>
+        • 拖入含文本层的电子发票 PDF（如全电发票），毫秒级直读，准确率极高；<br>
+        • 扫描件 PDF（无文本层）无法直读，会提示“请截图识别”，请用截图/图片方式；<br>
+        • 加密 PDF 会提示“请先解密后再拖入”；<br>
+        • 队列中 PDF 文件名前带 📄 图标，便于区分；<br>
+        • 全 PDF 批次不需要等待 PaddleOCR 引擎加载，直接进识别进度；<br>
+        • 双击表格中的 PDF 行可在软件内预览（支持翻页），点“用系统阅读器打开”可跳转外部程序。</p>
 
-        <p><b>3. 重复发票预警</b><br>
+        <p><b>3. 批量识别与重识别（v1.2.0 新增）</b><br>
+        • 拖入多张图片/PDF 后点击“开始批量识别”，进度条显示引擎加载及识别进度；<br>
+        • 识别完成后可一键复制为 CSV / Markdown / 纯文本，或直接“导出为 Excel”；<br>
+        • 表格支持点击表头排序；除文件名外，双击单元格可直接修改错误内容；<br>
+        • <b>右键表格行</b>可“重新识别此行”或“批量重试所有失败/低置信度行”；<br>
+        • 重识别仅更新当前表格，<b>不修改历史台账</b>（如需更新台账，请到历史面板删除旧记录后重新识别）。</p>
+
+        <p><b>4. 重复发票预警</b><br>
         • 黄色高亮：当前批次内发票号码重复；<br>
         • 浅红色高亮：与本地历史库中已识别过的发票号码重复（跨批次防重）；<br>
         • 历史记录保存在本地 <code>%AppData%/FruitInvoice/data.db</code>，可在“历史记录”面板搜索、清理、导出。</p>
 
-        <p><b>4. 自动更新与隐私</b><br>
+        <p><b>5. 自动更新与隐私</b><br>
         启动后 2 秒内会静默 GET 一次公共仓库的 <code>version.json</code>，仅携带
         <code>User-Agent: FruitInvoice/{CURRENT_VERSION}</code>，不包含任何用户数据；
         超时/断网静默忽略，不弹窗。可在此处关闭自动检查。<br>
         发现新版本时状态栏右下角会出现可点击链接；点击后打开浏览器前往下载页。</p>
 
-        <p><b>5. 为什么杀毒软件可能误报？</b><br>
+        <p><b>6. 为什么杀毒软件可能误报？</b><br>
         本软件使用 PyInstaller 打包，并内置 PaddleOCR 离线模型与大量 C++ 动态链接库（.dll），
-        部分杀毒软件可能对未签名独立程序产生误报。本软件无任何恶意代码，可断网运行验证；
+        部分杀毒软件可能对未签名独立程序产生误报。本软件无任何恶意代码，可断网运行验证；<br>
         如被拦截，请添加到信任区/白名单。</p>
 
-        <p><b>6. 离线隐私声明</b><br>
-        所有图片识别、结构化提取、历史记录均在您的电脑本地完成，不上传任何图片、文字或个人信息；<br>
+        <p><b>7. 离线隐私声明</b><br>
+        所有图片识别、PDF 解析、结构化提取、历史记录均在您的电脑本地完成，不上传任何图片、文字或个人信息；<br>
         除启动时静默检查版本更新外（仅 GET 公共仓库版本信息，不携带任何用户数据），软件无需联网。</p>
+
+        <p><b>8. 已知限制</b><br>
+        • 扫描件 PDF（无文本层）暂不支持自动 OCR 回退，请截图识别；<br>
+        • OFD 格式暂不支持，请先转换为 PDF 或截图识别。</p>
 
         <p style="color:#64748B;">项目地址：<a href="{GITCODE_REPO_URL}">{GITCODE_REPO_URL}</a></p>
         """)
@@ -824,6 +846,10 @@ class MainWindow(QMainWindow):
         self.total_tasks = 0
         self.completed_tasks = 0
 
+        # v1.2.0 新增：批量与重识别状态标志
+        self._batch_running = False
+        self._re_recognizing = 0
+
         self.db_enabled = False
         try:
             db.init_db()
@@ -857,7 +883,7 @@ class MainWindow(QMainWindow):
 
         self.preload_thread.start()
 
-    # ================= v1.1.1 自动更新检测 =================
+    # ================= 自动更新检测 =================
     def init_update_ui(self):
         """状态栏右侧永久更新提示 Label（初始隐藏，发现新版才显示）"""
         self._latest_update_url = GITCODE_REPO_URL + "/releases"
@@ -897,22 +923,13 @@ class MainWindow(QMainWindow):
         print(f"[UpdateCheck] 主线程收到更新信号：v{version}")
         self._latest_update_url = download_url or (GITCODE_REPO_URL + "/releases")
 
-        # 1) 状态栏右下角永久链接
         self.update_label.setText(f"✨ 发现新版本 v{version}（当前 v{CURRENT_VERSION}）")
         self.update_label.setToolTip(
             f"点击前往下载\n{release_notes}" if release_notes else "点击前往下载"
         )
         self.update_label.setVisible(True)
-        self.update_label.show()   # 显式 show 兜底
+        self.update_label.show()
 
-        # 2) 诊断打印：label 是否真显示、几何尺寸、statusBar 是否可见
-        sb = self.statusBar()
-        print(f"[UpdateCheck] statusBar visible={sb.isVisible()}, height={sb.height()}")
-        print(f"[UpdateCheck] label visible={self.update_label.isVisible()}, "
-              f"geometry={self.update_label.geometry().getRect()}, "
-              f"text={self.update_label.text()!r}")
-
-        # 3) 系统托盘通知 —— 用户一定能看到（不受窗口是否在最前影响）
         try:
             self.tray_icon.showMessage(
                 "✨ 发现新版本",
@@ -921,12 +938,10 @@ class MainWindow(QMainWindow):
                 QSystemTrayIcon.Information,
                 6000,
             )
-            print("[UpdateCheck] tray_icon.showMessage 已发送")
         except Exception as e:
             print(f"[UpdateCheck] tray_icon.showMessage 失败: {e!r}")
 
-        # 4) 状态栏中央临时消息（8 秒）
-        sb.showMessage(
+        self.statusBar().showMessage(
             f"✨ 发现新版本 v{version}（当前 v{CURRENT_VERSION}），点击右下角链接前往下载",
             8000,
         )
@@ -944,7 +959,7 @@ class MainWindow(QMainWindow):
 
         self.btn_paste = QPushButton("粘贴截图")
         self.btn_paste.clicked.connect(self.paste_from_clipboard)
-        self.btn_load = QPushButton("添加图片")
+        self.btn_load = QPushButton("添加文件")
         self.btn_load.clicked.connect(self.load_files)
         self.btn_clear = QPushButton("清空列表")
         self.btn_clear.clicked.connect(self.clear_all)
@@ -1052,6 +1067,9 @@ class MainWindow(QMainWindow):
         self.table.horizontalHeader().setSectionsClickable(True)
         self.table.itemDoubleClicked.connect(self.show_original_image)
         self.table.itemChanged.connect(self.on_item_changed)
+        # v1.2.0 新增：右键菜单
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_table_context_menu)
         right_layout.addWidget(self.table, 1)
 
         self.text_preview = QTextEdit()
@@ -1100,7 +1118,7 @@ class MainWindow(QMainWindow):
         self.paste_from_clipboard()
 
     def closeEvent(self, event):
-        # v1.1.1：等待更新检查线程结束，避免 QThread 销毁警告
+        # 等待更新检查线程结束
         t = getattr(self, "update_thread", None)
         if t is not None and t.isRunning():
             t.wait(3000)
@@ -1115,6 +1133,19 @@ class MainWindow(QMainWindow):
             event.ignore()
         else:
             event.accept()
+
+    def cleanup(self):
+        """程序真正退出时调用，关闭线程池，避免后台 worker 未回收"""
+        try:
+            self.executor.shutdown(wait=True, cancel_futures=True)
+        except Exception:
+            pass
+        t = getattr(self, "update_thread", None)
+        if t is not None and t.isRunning():
+            try:
+                t.wait(3000)
+            except Exception:
+                pass
 
     def open_help(self):
         dlg = HelpDialog(self)
@@ -1139,6 +1170,7 @@ class MainWindow(QMainWindow):
                 f"读取历史数据库失败，已禁用历史功能。\n{e}"
             )
 
+    # ================= 队列管理 =================
     def add_images_to_queue(self, paths):
         for p in paths:
             if p == "clipboard":
@@ -1153,7 +1185,10 @@ class MainWindow(QMainWindow):
 
             if p not in self.image_queue:
                 self.image_queue.append(p)
-                item = QListWidgetItem(os.path.basename(p))
+                ext = os.path.splitext(p)[1].lower()
+                basename = os.path.basename(p)
+                display_name = f"📄 {basename}" if ext == ".pdf" else basename
+                item = QListWidgetItem(display_name)
                 item.setData(Qt.UserRole, p)
                 self.list_queue.addItem(item)
 
@@ -1191,20 +1226,35 @@ class MainWindow(QMainWindow):
 
     def load_files(self):
         paths, _ = QFileDialog.getOpenFileNames(
-            self, "选择图片(可多选)", "", "Images (*.png *.jpg *.jpeg *.bmp *.tiff)"
+            self, "选择文件(可多选)", "", FILE_DIALOG_FILTER
         )
         if paths:
             self.add_images_to_queue(paths)
 
+    # ================= 文件名展示辅助 =================
+    @staticmethod
+    def _display_filename(img_path: str, is_low_conf: bool = False, is_failed: bool = False) -> str:
+        basename = os.path.basename(img_path)
+        is_pdf = img_path.lower().endswith(".pdf")
+        if is_failed:
+            return f"⚠️ 📄 {basename}" if is_pdf else f"⚠️ {basename}"
+        if is_pdf:
+            return f"⚠️ 📄 {basename}" if is_low_conf else f"📄 {basename}"
+        return f"⚠️ {basename}" if is_low_conf else basename
+
+    # ================= 批量识别 =================
     def start_batch_ocr(self):
         if not self.image_queue:
             return
 
+        self._batch_running = True
         self.btn_ocr.setEnabled(False)
         self.btn_clear.setEnabled(False)
         self.btn_load.setEnabled(False)
         self.btn_copy.setEnabled(False)
         self.btn_export.setEnabled(False)
+        # v1.2.0：批量识别期间禁用右键菜单，避免状态冲突
+        self.table.setContextMenuPolicy(Qt.NoContextMenu)
 
         self.batch_results.clear()
         self.results_dict.clear()
@@ -1223,24 +1273,29 @@ class MainWindow(QMainWindow):
         self.total_tasks = len(self.image_queue)
         self.completed_tasks = 0
 
-        if OCRWorker._ocr_instance is None:
-            self.progress_bar.setRange(0, 0)
-            self.lbl_status.setText("⚡ 引擎正在加载中，请耐心等待...")
-            self.lbl_status.setStyleSheet("color: #D97706; font-weight: bold; font-size: 13px;")
-        else:
+        # 全 PDF 批次不需要等 PaddleOCR 引擎加载
+        all_pdf = all(p.lower().endswith(".pdf") for p in self.image_queue)
+        if all_pdf or OCRWorker._ocr_instance is not None:
             self.progress_bar.setRange(0, self.total_tasks)
             self.lbl_status.setText(f"正在识别 0 / {self.total_tasks} ...")
             self.lbl_status.setStyleSheet("color: #2563EB; font-weight: bold; font-size: 13px;")
+        else:
+            self.progress_bar.setRange(0, 0)
+            self.lbl_status.setText("⚡ 引擎正在加载中，请耐心等待...")
+            self.lbl_status.setStyleSheet("color: #D97706; font-weight: bold; font-size: 13px;")
 
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(True)
         self.lbl_status.setVisible(True)
 
         self.workers.clear()
-        self.statusBar().showMessage(f"正在分配多线程任务 (共 {self.total_tasks} 张)...")
+        self.statusBar().showMessage(f"正在分配多线程任务 (共 {self.total_tasks} 个)...")
 
         for index, img_path in enumerate(self.image_queue):
-            worker = OCRWorker(img_path, index)
+            if img_path.lower().endswith(".pdf"):
+                worker = PDFWorker(img_path, index)
+            else:
+                worker = OCRWorker(img_path, index)
             worker.finished.connect(self.on_single_ocr_done)
             worker.error.connect(self.on_single_ocr_error)
             self.workers.append(worker)
@@ -1250,13 +1305,18 @@ class MainWindow(QMainWindow):
         index = raw_result.get("index", 0)
         img_path = self.image_queue[index]
         filename = os.path.basename(img_path)
+        source = raw_result.get("source", "ocr")
 
         pairs = structure_text(raw_result["data"])
         row_data = [filename]
 
-        is_low_conf = raw_result.get("avg_score", 1.0) < 0.85
-        if is_low_conf:
-            row_data[0] = f"⚠️ {filename}"
+        # PDF 文本层置信度满分，不标低置信度
+        if source == "pdf_text":
+            is_low_conf = False
+        else:
+            is_low_conf = raw_result.get("avg_score", 1.0) < 0.85
+
+        row_data[0] = self._display_filename(img_path, is_low_conf=is_low_conf)
 
         pair_dict = dict(pairs)
         for header in BATCH_HEADERS[1:-1]:
@@ -1323,9 +1383,9 @@ class MainWindow(QMainWindow):
 
     def on_single_ocr_error(self, msg, index):
         img_path = self.image_queue[index]
-        filename = os.path.basename(img_path)
+        display_name = self._display_filename(img_path, is_failed=True)
         self.results_dict[index] = (
-            [filename, "识别失败", "", "", "", "", msg],
+            [display_name, "识别失败", "", "", "", "", msg],
             True,
             False,
             False,
@@ -1345,6 +1405,9 @@ class MainWindow(QMainWindow):
             self.on_batch_finished()
 
     def on_batch_finished(self):
+        self._batch_running = False
+        # v1.2.0：恢复右键菜单
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.statusBar().showMessage("批量识别完成！", 5000)
         self.btn_ocr.setEnabled(True)
         self.btn_clear.setEnabled(True)
@@ -1525,13 +1588,19 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "导出失败", f"写入 Excel 时发生错误：\n{str(e)}")
 
+    # ================= v1.2.0 双击预览：图片 / PDF =================
     def show_original_image(self, item):
         if item.column() != 0:
             return
 
         img_path = item.data(Qt.UserRole)
         if not img_path or not os.path.exists(img_path):
-            QMessageBox.warning(self, "错误", "未找到原始图片文件，可能已被移动或删除。")
+            QMessageBox.warning(self, "错误", "未找到原始文件，可能已被移动或删除。")
+            return
+
+        # v1.2.0：PDF 在软件内预览（与图片一致）
+        if img_path.lower().endswith(".pdf"):
+            self._show_pdf_preview(img_path)
             return
 
         dialog = QDialog(self)
@@ -1555,6 +1624,382 @@ class MainWindow(QMainWindow):
         layout.addWidget(scroll)
         dialog.exec()
 
+    def _show_pdf_preview(self, pdf_path):
+        """
+        在软件内预览 PDF：第一页默认显示，支持翻页，可一键跳转系统阅读器。
+        依赖 pypdfium2（pdfplumber 0.11+ 的传递依赖）。
+        """
+        try:
+            import pypdfium2 as pdfium
+        except ImportError:
+            # 兜底：pypdfium2 不可用时降级为系统阅读器
+            QDesktopServices.openUrl(QUrl.fromLocalFile(pdf_path))
+            return
+
+        try:
+            pdf = pdfium.PdfDocument(pdf_path)
+            num_pages = len(pdf)
+        except Exception as e:
+            QMessageBox.warning(self, "错误", f"打开 PDF 失败：{e}")
+            return
+
+        if num_pages == 0:
+            try:
+                pdf.close()
+            except Exception:
+                pass
+            QMessageBox.warning(self, "错误", "PDF 没有页面")
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(
+            f"查看 PDF - {os.path.basename(pdf_path)}（共 {num_pages} 页）"
+        )
+        dialog.resize(920, 720)
+
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        label = QLabel()
+        label.setAlignment(Qt.AlignCenter)
+        label.setStyleSheet("background-color: #F3F4F6;")
+        scroll.setWidget(label)
+        layout.addWidget(scroll, 1)
+
+        # 底部页码控制
+        nav = QHBoxLayout()
+        nav.setSpacing(8)
+
+        btn_prev = QPushButton("◀ 上一页")
+        lbl_page = QLabel("")
+        lbl_page.setAlignment(Qt.AlignCenter)
+        lbl_page.setMinimumWidth(80)
+        btn_next = QPushButton("下一页 ▶")
+        btn_external = QPushButton("用系统阅读器打开")
+        btn_external.setObjectName("PrimaryBtn")
+
+        nav.addWidget(btn_prev)
+        nav.addWidget(lbl_page, 1)
+        nav.addWidget(btn_next)
+        nav.addStretch()
+        nav.addWidget(btn_external)
+        layout.addLayout(nav)
+
+        state = {"page": 0}
+
+        def render_page(page_idx):
+            try:
+                page = pdf[page_idx]
+                # scale=2 提高清晰度；to_pil() 返回 PIL.Image
+                pil_image = page.render(scale=2).to_pil()
+                if pil_image.mode != "RGB":
+                    pil_image = pil_image.convert("RGB")
+                raw = pil_image.tobytes("raw", "RGB")
+                # .copy() 确保 QImage 自己持有数据副本（避免 raw 被 GC）
+                qimg = QImage(
+                    raw,
+                    pil_image.width,
+                    pil_image.height,
+                    pil_image.width * 3,
+                    QImage.Format_RGB888,
+                ).copy()
+                pixmap = QPixmap.fromImage(qimg)
+
+                # 限制最大宽度，避免超大页撑爆内存
+                max_width = 880
+                if pixmap.width() > max_width:
+                    pixmap = pixmap.scaledToWidth(max_width, Qt.SmoothTransformation)
+
+                label.setPixmap(pixmap)
+                label.adjustSize()
+
+                state["page"] = page_idx
+                lbl_page.setText(f"{page_idx + 1} / {num_pages}")
+                btn_prev.setEnabled(page_idx > 0)
+                btn_next.setEnabled(page_idx < num_pages - 1)
+            except Exception as e:
+                label.setText(f"渲染失败：{e}")
+                label.adjustSize()
+
+        def go_prev():
+            if state["page"] > 0:
+                render_page(state["page"] - 1)
+
+        def go_next():
+            if state["page"] < num_pages - 1:
+                render_page(state["page"] + 1)
+
+        btn_prev.clicked.connect(go_prev)
+        btn_next.clicked.connect(go_next)
+        btn_external.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(pdf_path))
+        )
+
+        render_page(0)
+
+        try:
+            dialog.exec()
+        finally:
+            try:
+                pdf.close()
+            except Exception:
+                pass
+
+    # ================= v1.2.0 右键菜单与单行重识别 =================
+    def _show_table_context_menu(self, pos):
+        if self.table.rowCount() == 0:
+            return
+        if self._batch_running or self._re_recognizing > 0:
+            return
+
+        item = self.table.itemAt(pos)
+        if item is None:
+            return
+        self.table.selectRow(item.row())
+
+        row0_item = self.table.item(item.row(), 0)
+
+        menu = QMenu(self)
+        act_re = QAction("🔄 重新识别此行", self)
+        act_re.triggered.connect(self.re_recognize_selected)
+        menu.addAction(act_re)
+
+        act_re_all = QAction("🔄 批量重试所有失败/低置信度行", self)
+        act_re_all.triggered.connect(self.re_recognize_all_failed)
+        menu.addAction(act_re_all)
+
+        menu.addSeparator()
+
+        act_view = QAction("🖼 查看原图 / 打开文件", self)
+        act_view.triggered.connect(
+            lambda: self.show_original_image(row0_item) if row0_item else None
+        )
+        menu.addAction(act_view)
+
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def _get_selected_row_info(self):
+        """返回 (batch_results 索引, 文件路径)；排序后仍准确"""
+        items = self.table.selectedItems()
+        if not items:
+            return None
+        row = items[0].row()
+        path_item = self.table.item(row, 0)
+        if path_item is None:
+            return None
+        idx = path_item.data(Qt.UserRole + 1)
+        img_path = path_item.data(Qt.UserRole)
+        if idx is None or not (0 <= idx < len(self.batch_results)):
+            return None
+        return idx, img_path
+
+    def _confirm_overwrite(self, idx):
+        row_data = self.batch_results[idx][0]
+        is_failed = "识别失败" in str(row_data[1])
+        if is_failed:
+            return True
+        result = QMessageBox.question(
+            self, "确认重识别",
+            "重新识别将覆盖当前行所有内容（包括您的手动修改），是否继续？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        return result == QMessageBox.Yes
+
+    def re_recognize_selected(self):
+        if self._re_recognizing > 0:
+            QMessageBox.information(self, "提示", "已有重识别任务在进行中，请稍候")
+            return
+        info = self._get_selected_row_info()
+        if not info:
+            QMessageBox.information(self, "提示", "请先在表格中选中要重识别的行")
+            return
+        idx, img_path = info
+        if not self._confirm_overwrite(idx):
+            return
+        self._re_recognize_one(idx, img_path)
+
+    def re_recognize_all_failed(self):
+        if self._re_recognizing > 0:
+            QMessageBox.information(self, "提示", "已有重识别任务在进行中，请稍候")
+            return
+        failed_indices = [
+            idx for idx, r in enumerate(self.batch_results)
+            if r[1] or "识别失败" in str(r[0][1])
+        ]
+        if not failed_indices:
+            QMessageBox.information(self, "提示", "没有识别失败或低置信度的行")
+            return
+        result = QMessageBox.question(
+            self, "批量重试",
+            f"将对 {len(failed_indices)} 行重新识别，是否继续？\n\n"
+            f"注意：重识别仅更新当前表格，不修改历史台账。",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if result != QMessageBox.Yes:
+            return
+        for idx in failed_indices:
+            img_path = self.batch_results[idx][4]
+            self._re_recognize_one(idx, img_path, silent=True)
+
+    def _re_recognize_one(self, idx, img_path, silent=False):
+        if not img_path or not os.path.exists(img_path):
+            if not silent:
+                QMessageBox.warning(self, "错误", "原始文件不存在，无法重识别")
+            return
+
+        self._re_recognizing += 1
+        if not silent:
+            self.btn_ocr.setEnabled(False)
+            self.btn_clear.setEnabled(False)
+            self.btn_load.setEnabled(False)
+            self.lbl_status.setText(f"正在重新识别：{os.path.basename(img_path)}")
+            self.lbl_status.setStyleSheet("color: #2563EB; font-weight: bold; font-size: 13px;")
+            self.lbl_status.setVisible(True)
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.setVisible(True)
+
+        if img_path.lower().endswith(".pdf"):
+            worker = PDFWorker(img_path, idx)
+        else:
+            worker = OCRWorker(img_path, idx)
+
+        worker.finished.connect(partial(self._on_re_recognize_done, idx, silent))
+        worker.error.connect(partial(self._on_re_recognize_error, idx, silent))
+        self.workers.append(worker)
+        self.executor.submit(worker.run)
+
+    def _on_re_recognize_done(self, idx, silent, raw_result):
+        try:
+            self._merge_re_recognize_result(idx, raw_result)
+            self._update_single_row(idx)
+        except Exception as e:
+            print(f"重识别合并失败: {e}")
+        finally:
+            self._re_recognizing -= 1
+            if self._re_recognizing == 0:
+                self._restore_buttons_after_re_recognize()
+                if not silent:
+                    self.progress_bar.setVisible(False)
+                    self.lbl_status.setVisible(False)
+                self.statusBar().showMessage("重新识别完成（不更新历史台账）", 4000)
+
+    def _on_re_recognize_error(self, idx, silent, msg, _index):
+        try:
+            img_path = self.batch_results[idx][4]
+            display_name = self._display_filename(img_path, is_failed=True)
+            self.batch_results[idx] = (
+                [display_name, "识别失败", "", "", "", "", msg],
+                True,
+                False,
+                False,
+                img_path,
+            )
+            self._update_single_row(idx)
+        except Exception as e:
+            print(f"重识别错误处理失败: {e}")
+        finally:
+            self._re_recognizing -= 1
+            if self._re_recognizing == 0:
+                self._restore_buttons_after_re_recognize()
+                if not silent:
+                    self.progress_bar.setVisible(False)
+                    self.lbl_status.setVisible(False)
+
+    def _merge_re_recognize_result(self, idx, raw_result):
+        img_path = self.batch_results[idx][4]
+        source = raw_result.get("source", "ocr")
+
+        pairs = structure_text(raw_result["data"])
+        row_data = [os.path.basename(img_path)]
+
+        if source == "pdf_text":
+            is_low_conf = False
+        else:
+            is_low_conf = raw_result.get("avg_score", 1.0) < 0.85
+
+        row_data[0] = self._display_filename(img_path, is_low_conf=is_low_conf)
+
+        pair_dict = dict(pairs)
+        for header in BATCH_HEADERS[1:-1]:
+            row_data.append(pair_dict.get(header, ""))
+        other_items = [f"{k}:{v}" for k, v in pairs if k not in BATCH_HEADERS[1:-1]]
+        row_data.append("; ".join(other_items))
+
+        clean_no = pair_dict.get("发票号码/单号", "").replace(" [⚠️长度异常]", "").strip()
+
+        # 历史台账不动：保持首次识别的状态
+        is_hist_dup = self.batch_results[idx][3]
+
+        # 批次内查重：与其他行比对（排除自身）
+        is_batch_dup = False
+        if clean_no and clean_no != "识别失败":
+            for i, r in enumerate(self.batch_results):
+                if i == idx:
+                    continue
+                other_no = str(r[0][1]).replace(" [⚠️长度异常]", "").strip()
+                if other_no == clean_no:
+                    is_batch_dup = True
+                    break
+
+        is_duplicate = is_batch_dup or is_hist_dup
+        self.batch_results[idx] = (row_data, is_low_conf, is_duplicate, is_hist_dup, img_path)
+
+    def _update_single_row(self, idx):
+        """只刷新一行，不重建整表、不重置排序"""
+        row_data, is_low_conf, is_duplicate, is_hist_dup, img_path = self.batch_results[idx]
+
+        target_row = -1
+        for r in range(self.table.rowCount()):
+            it = self.table.item(r, 0)
+            if it and it.data(Qt.UserRole + 1) == idx:
+                target_row = r
+                break
+        if target_row < 0:
+            self.refresh_preview()
+            return
+
+        self.table.blockSignals(True)
+        for j, cell in enumerate(row_data):
+            if BATCH_HEADERS[j] == "金额":
+                item = SortableTableWidgetItem(str(cell), parse_amount_sort_key(cell))
+            elif BATCH_HEADERS[j] == "开票日期":
+                item = SortableTableWidgetItem(str(cell), parse_date_sort_key(cell))
+            else:
+                item = SortableTableWidgetItem(str(cell), str(cell))
+
+            if is_hist_dup:
+                item.setBackground(QBrush(QColor("#FFCCCC")))
+                f = item.font()
+                f.setBold(True)
+                item.setFont(f)
+            elif is_duplicate:
+                item.setBackground(QBrush(QColor("#FFF2CC")))
+                f = item.font()
+                f.setBold(True)
+                item.setFont(f)
+
+            if is_low_conf:
+                item.setForeground(Qt.red)
+
+            if j == 0:
+                item.setData(Qt.UserRole, img_path)
+                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+
+            item.setData(Qt.UserRole + 1, idx)
+            item.setData(Qt.UserRole + 2, j)
+            self.table.setItem(target_row, j, item)
+        self.table.blockSignals(False)
+
+    def _restore_buttons_after_re_recognize(self):
+        self.btn_ocr.setEnabled(len(self.image_queue) > 0)
+        self.btn_clear.setEnabled(True)
+        self.btn_load.setEnabled(True)
+
 
 def main():
     app = QApplication(sys.argv)
@@ -1576,6 +2021,7 @@ def main():
         app.setWindowIcon(QIcon(icon_path))
 
     win = MainWindow()
+    app.aboutToQuit.connect(win.cleanup)
     win.show()
 
     sys.exit(app.exec())

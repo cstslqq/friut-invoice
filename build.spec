@@ -1,6 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 import os
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
 
 # ========== 静态资源 ==========
 datas = [
@@ -17,19 +17,59 @@ hiddenimports = [
     'imghdr', 'skimage', 'lmdb', 'numpy',
     'scipy.special._cdflib',  # 修复 scipy 缺少 _cdflib 的报错
 
-    # ===== v1.1.1 新增：本项目模块 =====
+    # ===== v1.1.1 本项目模块 =====
     'settings',
     'updater',
 
-    # ===== v1.1.1 新增：openpyxl 导出 Excel =====
+    # ===== v1.1.1 openpyxl 导出 Excel =====
     'openpyxl',
     'openpyxl.cell._writer',
     'openpyxl.styles',
     'openpyxl.utils',
     'openpyxl.workbook',
+
+    # ===== v1.2.0 PDF 直读：本项目模块 =====
+    'pdf_parser',
+    'pdf_worker',
+
+    # ===== v1.2.0 PDF 直读：pdfplumber / pdfminer =====
+    'pdfplumber',
+    'pdfminer',
+    'pdfminer.high_level',
+    'pdfminer.layout',
+    'pdfminer.pdfinterp',
+    'pdfminer.converter',
+    'pdfminer.pdfpage',
+    'pdfminer.psparser',
+    'pdfminer.pdfdocument',
+    'pdfminer.pdftypes',
+    'pdfminer.utils',
+    'pdfminer.pdffont',
+    'pdfminer.pdfdevice',
+    'pdfminer.pdfparser',
+    'pdfminer.cmapdb',
+
+    # ===== v1.2.0 PDF 直读：pdfminer 运行时依赖 =====
+    # charset_normalizer：pdfminer.six >= 20221105 使用的字符集检测
+    # chardet：兼容老版本 pdfminer.six
+    'charset_normalizer',
+    'chardet',
+    'cryptography',
+    'cryptography.fernet',
+    'cryptography.hazmat',
+    'cryptography.hazmat.backends',
+    'cryptography.hazmat.primitives',
+    'cryptography.hazmat.primitives.ciphers',
+
+    # ===== v1.2.0 PDF 内嵌预览（pypdfium2 渲染到 QPixmap）=====
+    'pypdfium2',
+    'pypdfium2_raw',
+    'PIL',
+    'PIL.Image',
+    'PIL.ImageQt',
 ]
 
-# ========== 核心修复：强制收集所有大库 ==========
+# ========== 核心修复：强制收集大库 ==========
 tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('paddleocr')
 datas += tmp_datas
 binaries += tmp_binaries
@@ -56,6 +96,47 @@ datas += tmp_datas
 binaries += tmp_binaries
 hiddenimports += tmp_hiddenimports
 
+# ========== v1.2.0 PDF 解析：显式收集 data / 子模块 ==========
+# pdfminer 有 cmap 数据文件（Adobe-GB1/Japan1/CNS1/Korea1 等字符映射）需要随包携带
+try:
+    datas += collect_data_files('pdfminer')
+except Exception as e:
+    print(f"[WARN] collect_data_files(pdfminer) 失败: {e}")
+
+try:
+    hiddenimports += collect_submodules('pdfminer')
+except Exception as e:
+    print(f"[WARN] collect_submodules(pdfminer) 失败: {e}")
+
+try:
+    hiddenimports += collect_submodules('pdfplumber')
+except Exception as e:
+    print(f"[WARN] collect_submodules(pdfplumber) 失败: {e}")
+
+# charset_normalizer 有 md__mypyc 等数据文件，保险起见也收集
+try:
+    datas += collect_data_files('charset_normalizer')
+except Exception:
+    pass
+
+# ========== v1.2.0 PDF 内嵌预览：pypdfium2 显式收集 ==========
+# pypdfium2 自带 pdfium.dll（Windows 下是 pypdfium2_raw/pdfium.dll），必须随包
+try:
+    tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('pypdfium2')
+    datas += tmp_datas
+    binaries += tmp_binaries
+    hiddenimports += tmp_hiddenimports
+except Exception as e:
+    print(f"[WARN] collect_all(pypdfium2) 失败: {e}")
+
+try:
+    tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('pypdfium2_raw')
+    datas += tmp_datas
+    binaries += tmp_binaries
+    hiddenimports += tmp_hiddenimports
+except Exception as e:
+    print(f"[WARN] collect_all(pypdfium2_raw) 失败: {e}")
+
 a = Analysis(
     ['main.py'],
     pathex=[],
@@ -72,7 +153,8 @@ a = Analysis(
         'modelscope', 'pytest', 'sphinx',
 
         # 剔除完全没用到的第三方库
-        'pymupdf', 'fitz', 'lxml', 'Cython', 'docx', 'chardet',
+        # ⚠️ v1.2.0 不能排除 chardet / charset_normalizer（pdfminer 需要）
+        'pymupdf', 'fitz', 'lxml', 'Cython', 'docx',
 
         # PySide6 深度瘦身
         'PySide6.QtWebEngineCore',
@@ -96,6 +178,8 @@ a = Analysis(
         'PySide6.QtTranslations',
 
         # 【千万别在这里写 'paddle', 'paddleocr', 'skimage', 'numpy'】
+        # 【千万别在这里写 'chardet', 'charset_normalizer', 'cryptography'】
+        # 【千万别在这里写 'pypdfium2', 'pypdfium2_raw'】
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
