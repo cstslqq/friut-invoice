@@ -46,6 +46,24 @@ https://github.com/cstslqq/friut-invoice
 
 涉密办公：处理敏感合同、内部报表，物理隔绝外部网络风险。
 
+🛠️ 技术栈
+
+Python：python>=3.10.11
+
+GUI：PySide6
+
+OCR 引擎：PaddleOCR / PaddlePaddle（PP-OCR 移动端离线模型）
+
+图像处理：OpenCV（opencv-python-headless）、NumPy、Pillow、scikit-image
+
+结构化提取：正则与规则引擎
+
+本地持久化：SQLite3
+
+剪贴板与导出：pyperclip、openpyxl（CSV / Markdown / Excel）
+
+打包分发：PyInstaller
+
 
 🚨 【必读】安装与使用重要提示
 
