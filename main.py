@@ -521,7 +521,9 @@ class HelpDialog(QDialog):
         <p><b>2. PDF 电子发票直读（v1.2.0 新增）</b><br>
         • 拖入含文本层的电子发票 PDF（如全电发票），毫秒级直读，准确率极高；<br>
         • 扫描件 PDF（无文本层）无法直读，会提示“请截图识别”，请用截图/图片方式；<br>
-        • 加密 PDF 会提示“请先解密后再拖入”；<br>
+        • 加密 PDF 或受单位文档加密系统保护的文件会提示具体原因；<br>
+        • 若单位安装了亿赛通 E-SafeNet / 绿盾 / IP-Guard 等透明加密系统，未加白的 FruitInvoice.exe 读到的是密文，
+        请让 IT 将 FruitInvoice.exe 加入受信任进程，或先用白名单程序另存为明文 PDF 再拖入；<br>
         • 队列中 PDF 文件名前带 📄 图标，便于区分；<br>
         • 全 PDF 批次不需要等待 PaddleOCR 引擎加载，直接进识别进度；<br>
         • 双击表格中的 PDF 行可在软件内预览（支持翻页），点“用系统阅读器打开”可跳转外部程序。</p>
@@ -555,7 +557,10 @@ class HelpDialog(QDialog):
 
         <p><b>8. 已知限制</b><br>
         • 扫描件 PDF（无文本层）暂不支持自动 OCR 回退，请截图识别；<br>
-        • OFD 格式暂不支持，请先转换为 PDF 或截图识别。</p>
+        • OFD 格式暂不支持，请先转换为 PDF 或截图识别；<br>
+        • 若单位安装了文档加密/防泄漏系统（如亿赛通 E-SafeNet、绿盾、IP-Guard 等），
+        未加白的 FruitInvoice.exe 读到的是密文，PDF 识别会失败。请让 IT 把 FruitInvoice.exe 加入加密系统受信任进程，
+        或先手动解密为明文 PDF 再拖入，也可改用截图识别。</p>
 
         <p style="color:#64748B;">项目地址：<a href="{GITCODE_REPO_URL}">{GITCODE_REPO_URL}</a></p>
         """)
@@ -1640,7 +1645,12 @@ class MainWindow(QMainWindow):
             pdf = pdfium.PdfDocument(pdf_path)
             num_pages = len(pdf)
         except Exception as e:
-            QMessageBox.warning(self, "错误", f"打开 PDF 失败：{e}")
+            QMessageBox.warning(
+                self, "错误",
+                f"打开 PDF 失败：{e}\n\n"
+                "如文件被单位文档加密系统（如亿赛通 E-SafeNet）透明加密，"
+                "请先用白名单程序打开或让 IT 将 FruitInvoice.exe 加入受信任进程。"
+            )
             return
 
         if num_pages == 0:

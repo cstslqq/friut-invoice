@@ -136,6 +136,20 @@ try:
     hiddenimports += tmp_hiddenimports
 except Exception as e:
     print(f"[WARN] collect_all(pypdfium2_raw) 失败: {e}")
+	
+# ========== v1.2.0 修复：cryptography / cffi / charset_normalizer 必须完整收集 ==========
+# 原因：pdfminer.six 解密带加密标记的电子发票 PDF 需要 cryptography。
+# 仅写 hiddenimports 不够，cryptography 的 _rust.pyd / .dll 必须用 collect_all 收集，
+# 否则打包后解密失败，报 "No /Root object! - Is this really a PDF?"。
+for pkg in ('cryptography', 'cffi', 'charset_normalizer', 'chardet'):
+    try:
+        tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all(pkg)
+        datas += tmp_datas
+        binaries += tmp_binaries
+        hiddenimports += tmp_hiddenimports
+        print(f"[OK] collect_all({pkg})")
+    except Exception as e:
+        print(f"[WARN] collect_all({pkg}) 失败: {e}")	
 
 a = Analysis(
     ['main.py'],
