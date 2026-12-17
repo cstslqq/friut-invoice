@@ -1,11 +1,17 @@
+# ocr_worker.py
+import os
+import sys
+import threading
+import uuid
 import logging
 from pathlib import Path
-import cv2
-import numpy as np
-import uuid
-import threading
-import os
 
+# ===== 必须在导入 cv2 / numpy / onnxruntime 之前设置 =====
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
+import numpy as np
 from PySide6.QtCore import QObject, Signal
 
 logging.getLogger("ppocr").setLevel(logging.ERROR)
@@ -14,22 +20,21 @@ logging.getLogger("paddle").setLevel(logging.ERROR)
 BASE = Path(__file__).parent
 MODEL_DIR = BASE / "models"
 
-# 全局推理锁（保证同一时刻只有一个线程在调用 C++ 推理）
 _ocr_lock = threading.Lock()
-# 初始化锁（防止后台预热和前台调用同时初始化，导致内存冲突）
 _init_lock = threading.Lock()
 
 
 def preprocess_image(image_path: str) -> str:
-    """P0 优化：倾斜校正 + 二维码屏蔽 + 兼容中文路径"""
-    # 【修改点 1】使用 np.fromfile + cv2.imdecode 兼容中文路径读取
+    """倾斜校正 + 二维码屏蔽 + 兼容中文路径；cv2 延迟导入避免 DLL 冲突"""
+    import cv2
+
     try:
         img = cv2.imdecode(np.fromfile(image_path, dtype=np.uint8), cv2.IMREAD_COLOR)
         if img is None:
             return image_path
     except Exception:
         return image_path
-    
+
     detector = cv2.QRCodeDetector()
     try:
         retval, points, _ = detector.detectAndDecode(img)
@@ -48,23 +53,126 @@ def preprocess_image(image_path: str) -> str:
             angle = -(90 + angle)
         else:
             angle = -angle
-            
+
         if 0.5 < abs(angle) < 15:
             (h, w) = img.shape[:2]
             center = (w // 2, h // 2)
             M = cv2.getRotationMatrix2D(center, angle, 1.0)
-            img = cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+            img = cv2.warpAffine(
+                img, M, (w, h),
+                flags=cv2.INTER_CUBIC,
+                borderMode=cv2.BORDER_REPLICATE,
+            )
 
     tmp_path = str(BASE / f".prep_{uuid.uuid4().hex}.png")
-    # 【修改点 2】使用 cv2.imencode 保存临时文件，彻底避开中文路径问题
-    cv2.imencode('.png', img)[1].tofile(tmp_path)
+    cv2.imencode(".png", img)[1].tofile(tmp_path)
     return tmp_path
+
+
+def _prepare_onnxruntime_env():
+    """把 onnxruntime/capi 加入 DLL 搜索路径，并再次确保环境变量"""
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+
+    try:
+        import importlib.util
+        spec = importlib.util.find_spec("onnxruntime")
+        if spec and spec.origin:
+            ort_dir = Path(spec.origin).parent
+            capi_dir = ort_dir / "capi"
+            if capi_dir.is_dir():
+                try:
+                    os.add_dll_directory(str(capi_dir))
+                except Exception:
+                    pass
+                os.environ["PATH"] = str(capi_dir) + os.pathsep + os.environ.get("PATH", "")
+                print(f"[OCR] 已加入 DLL 搜索路径: {capi_dir}")
+    except Exception as e:
+        print(f"[OCR] 准备 onnxruntime DLL 路径失败: {e!r}")
+
+
+def _check_env_versions():
+    """环境兼容性检查：给出明确错误而不是底层 DLL 报错"""
+    try:
+        np_ver = np.__version__
+    except Exception:
+        np_ver = "unknown"
+
+    if isinstance(np_ver, str) and np_ver.startswith("2."):
+        raise RuntimeError(
+            f"当前 numpy 版本为 {np_ver}，onnxruntime 需要 numpy 1.x。"
+            "请执行：pip install \"numpy==1.26.4\""
+        )
+
+    try:
+        import importlib.util
+        if importlib.util.find_spec("onnxruntime_gpu"):
+            print("[OCR] 警告：检测到 onnxruntime-gpu，可能与 CPU 版冲突；建议卸载 onnxruntime-gpu")
+    except Exception:
+        pass
+
+
+def _create_rapidocr():
+    """安全加载 RapidOCR，失败时给出可操作错误"""
+    _prepare_onnxruntime_env()
+    _check_env_versions()
+
+    try:
+        import onnxruntime as _ort
+        print(f"[OCR] onnxruntime={_ort.__version__} providers={_ort.get_available_providers()}")
+    except Exception as e:
+        raise RuntimeError(
+            f"onnxruntime 加载失败：{e}\n\n"
+            "请检查：\n"
+            "1. numpy 是否为 1.26.4（不能是 2.x）；\n"
+            "2. 是否同时安装 onnxruntime-gpu，若有请卸载；\n"
+            "3. 是否安装 VC++ 2015-2022 运行库；\n"
+            "4. 与 cv2 / paddlepaddle 共存时可能存在 OpenMP/DLL 冲突；\n"
+            "5. 可尝试升级 opencv-python-headless 到 4.8+；\n"
+            "6. 建议使用干净虚拟环境仅安装 requirements.txt。"
+        ) from e
+
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+    except Exception as e:
+        raise RuntimeError(
+            f"RapidOCR 导入失败：{e}\n"
+            "请执行：pip install -r requirements.txt"
+        ) from e
+
+    det_path = MODEL_DIR / "det.onnx"
+    rec_path = MODEL_DIR / "rec.onnx"
+    cls_path = MODEL_DIR / "cls.onnx"
+
+    kwargs = {}
+    if det_path.exists():
+        kwargs["det_model_path"] = str(det_path)
+    if rec_path.exists():
+        kwargs["rec_model_path"] = str(rec_path)
+    if cls_path.exists():
+        kwargs["cls_model_path"] = str(cls_path)
+
+    if not kwargs:
+        print("[OCR] 未找到 models/*.onnx，将使用 RapidOCR 内置模型")
+
+    try:
+        if kwargs:
+            return RapidOCR(**kwargs)
+        return RapidOCR()
+    except TypeError:
+        return RapidOCR()
+    except Exception as e:
+        raise RuntimeError(
+            f"RapidOCR 初始化失败：{e}\n"
+            "请确认 models/det.onnx、models/rec.onnx、models/cls.onnx 是否存在且有效；"
+            "或删除 models 目录让 RapidOCR 使用内置模型。"
+        ) from e
 
 
 class OCRWorker(QObject):
     finished = Signal(dict)
     error = Signal(str, int)
-
     _ocr_instance = None
 
     def __init__(self, image_path: str, index: int):
@@ -75,53 +183,44 @@ class OCRWorker(QObject):
     @classmethod
     def get_ocr(cls):
         if cls._ocr_instance is None:
-            # 双重检查锁定，确保多线程下只初始化一次
             with _init_lock:
                 if cls._ocr_instance is None:
-                    # 【修改点 3】限制底层数学库的线程数，防止 R6016 报错
-                    os.environ["OMP_NUM_THREADS"] = "1"
-                    os.environ["MKL_NUM_THREADS"] = "1"
-                    
-                    from paddleocr import PaddleOCR
-                    
-                    # 禁用外部模型源检查，略微加快加载速度
-                    os.environ["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
-                    
-                    cls._ocr_instance = PaddleOCR(
-                        det_model_dir=str(MODEL_DIR / "det"),
-                        rec_model_dir=str(MODEL_DIR / "rec"),
-                        cls_model_dir=str(MODEL_DIR / "cls"),
-                        lang="ch",
-                        use_angle_cls=True,
-                        use_gpu=False,
-                        show_log=False,
-                        enable_mkldnn=True,
-                    )
+                    cls._ocr_instance = _create_rapidocr()
         return cls._ocr_instance
 
     def run(self):
         try:
             ocr = self.get_ocr()
             preprocessed_path = preprocess_image(self.image_path)
-            
+
             with _ocr_lock:
-                result = ocr.ocr(preprocessed_path, cls=True)
-                
+                result, _ = ocr(preprocessed_path)
+
             lines = []
-            if result and result[0]:
-                for line in result[0]:
-                    text = line[1][0]
-                    score = line[1][1]
-                    lines.append({"text": text, "score": score})
-            
-            avg_score = sum([l["score"] for l in lines]) / len(lines) if lines else 0
-            
+            if result:
+                for item in result:
+                    if len(item) >= 3:
+                        text = str(item[1])
+                        try:
+                            score = float(item[2])
+                        except Exception:
+                            score = 1.0
+                        lines.append({"text": text, "score": score})
+
+            avg_score = sum(l["score"] for l in lines) / len(lines) if lines else 0
+
             if preprocessed_path != self.image_path and Path(preprocessed_path).exists():
                 try:
                     Path(preprocessed_path).unlink()
-                except:
+                except Exception:
                     pass
 
-            self.finished.emit({"type": "text", "data": lines, "avg_score": avg_score, "index": self.index})
+            self.finished.emit({
+                "type": "text",
+                "data": lines,
+                "avg_score": avg_score,
+                "index": self.index,
+                "source": "ocr",
+            })
         except Exception as e:
             self.error.emit(str(e), self.index)

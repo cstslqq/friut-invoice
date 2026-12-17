@@ -1,41 +1,37 @@
-# -*- coding: utf-8 -*-
-"""
-在联网环境运行一次，将 PaddleOCR 官方 mobile 模型复制到 ./models/{det,rec,cls}
-用法: python prepare_models.py
-"""
+# prepare_models.py
+"""准备 RapidOCR ONNX 模型到 ./models/{det,rec,cls}.onnx"""
 import shutil
 from pathlib import Path
 
-from paddleocr import PaddleOCR
+from rapidocr_onnxruntime import RapidOCR
 
 TARGET = Path(__file__).parent / "models"
+TARGET.mkdir(parents=True, exist_ok=True)
 
-print("[1/2] 触发 PaddleOCR 自动下载 mobile 模型 ...")
-PaddleOCR(lang="ch", use_angle_cls=True, use_gpu=False, show_log=False)
+# RapidOCR 首次运行会自动下载/解压模型到缓存；也可从包内目录复制
+try:
+    from rapidocr_onnxruntime import config
+    from rapidocr_onnxruntime.utils import download_model
+except Exception:
+    config = None
 
-cache = Path.home() / ".paddleocr" / "whl"
-print("[2/2] 从缓存复制到项目 models/ ...")
+print("[1/2] 触发 RapidOCR 模型准备 ...")
+RapidOCR()  # 首次调用会准备模型
 
-found = {"det": [], "rec": [], "cls": []}
-for p in cache.rglob("inference.pdmodel"):
-    d = p.parent
-    name = d.name.lower()
-    if "det" in name:
-        found["det"].append(d)
-    elif "rec" in name:
-        found["rec"].append(d)
-    elif "cls" in name:
-        found["cls"].append(d)
-
-for kind, dirs in found.items():
-    if not dirs:
-        print(f"  [WARN] 未找到 {kind} 模型")
-        continue
-    src = sorted(dirs)[-1]
-    dst = TARGET / kind
-    if dst.exists():
-        shutil.rmtree(dst)
-    shutil.copytree(src, dst)
-    print(f"  {kind}: {src.name} -> models/{kind}")
+print("[2/2] 从 rapidocr 包内复制模型到项目 models/ ...")
+# 具体路径按实际安装的 rapidocr_onnxruntime 结构确认
+import rapidocr_onnxruntime
+pkg_root = Path(rapidocr_onnxruntime.__file__).parent
+for name, target_name in [
+    ("models/det.onnx", "det.onnx"),
+    ("models/rec.onnx", "rec.onnx"),
+    ("models/cls.onnx", "cls.onnx"),
+]:
+    src = pkg_root / name
+    if src.exists():
+        shutil.copy2(src, TARGET / target_name)
+        print(f"  copied {name} -> models/{target_name}")
+    else:
+        print(f"  [WARN] 未找到 {src}")
 
 print("完成。断网后运行 main.py 验证无下载行为。")

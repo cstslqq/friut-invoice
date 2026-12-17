@@ -1,5 +1,5 @@
 {
-    "version": "1.1.1",
+    "version": "1.3.0",
     "download_url": "https://gitcode.com/cstslqq/friut-invoice/releases",
     "release_notes": "自动更新检测完善、打包体积优化、若干稳定性修复"
 }

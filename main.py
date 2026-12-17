@@ -1,5 +1,17 @@
-import sys
+# ===== 必须在导入 PySide6 / cv2 / onnxruntime 之前设置 =====
 import os
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
+# ===== 提前加载 onnxruntime，避免与 PySide6 的 VC runtime 冲突 =====
+try:
+    import onnxruntime as _ort_preload  # noqa: F401
+    print(f"[Preload] onnxruntime={_ort_preload.__version__}")
+except Exception as _e:
+    print(f"[Preload] onnxruntime 预加载失败: {_e!r}")
+
+import sys
 import re
 import ctypes
 import uuid
@@ -37,7 +49,7 @@ import settings
 from updater import check_for_update
 from pdf_worker import PDFWorker
 
-CURRENT_VERSION = "1.2.0"
+CURRENT_VERSION = "1.3.0"
 GITCODE_REPO_URL = "https://gitcode.com/cstslqq/friut-invoice"
 
 BATCH_HEADERS = ["文件名", "发票号码/单号", "开票日期", "金额", "税号", "明细/备注", "其他字段"]
@@ -525,7 +537,7 @@ class HelpDialog(QDialog):
         • 若单位安装了亿赛通 E-SafeNet / 绿盾 / IP-Guard 等透明加密系统，未加白的 FruitInvoice.exe 读到的是密文，
         请让 IT 将 FruitInvoice.exe 加入受信任进程，或先用白名单程序另存为明文 PDF 再拖入；<br>
         • 队列中 PDF 文件名前带 📄 图标，便于区分；<br>
-        • 全 PDF 批次不需要等待 PaddleOCR 引擎加载，直接进识别进度；<br>
+        • 全 PDF 批次不需要等待 OCR 引擎加载，直接进识别进度；<br>
         • 双击表格中的 PDF 行可在软件内预览（支持翻页），点“用系统阅读器打开”可跳转外部程序。</p>
 
         <p><b>3. 批量识别与重识别（v1.2.0 新增）</b><br>
@@ -547,7 +559,7 @@ class HelpDialog(QDialog):
         发现新版本时状态栏右下角会出现可点击链接；点击后打开浏览器前往下载页。</p>
 
         <p><b>6. 为什么杀毒软件可能误报？</b><br>
-        本软件使用 PyInstaller 打包，并内置 PaddleOCR 离线模型与大量 C++ 动态链接库（.dll），
+        本软件使用 PyInstaller 打包，并内置 RapidOCR 离线模型与大量 C++ 动态链接库（.dll），
         部分杀毒软件可能对未签名独立程序产生误报。本软件无任何恶意代码，可断网运行验证；<br>
         如被拦截，请添加到信任区/白名单。</p>
 
@@ -1278,7 +1290,7 @@ class MainWindow(QMainWindow):
         self.total_tasks = len(self.image_queue)
         self.completed_tasks = 0
 
-        # 全 PDF 批次不需要等 PaddleOCR 引擎加载
+        # 全 PDF 批次不需要等 OCR 引擎加载
         all_pdf = all(p.lower().endswith(".pdf") for p in self.image_queue)
         if all_pdf or OCRWorker._ocr_instance is not None:
             self.progress_bar.setRange(0, self.total_tasks)
@@ -1632,12 +1644,11 @@ class MainWindow(QMainWindow):
     def _show_pdf_preview(self, pdf_path):
         """
         在软件内预览 PDF：第一页默认显示，支持翻页，可一键跳转系统阅读器。
-        依赖 pypdfium2（pdfplumber 0.11+ 的传递依赖）。
+        依赖 pypdfium2。
         """
         try:
             import pypdfium2 as pdfium
         except ImportError:
-            # 兜底：pypdfium2 不可用时降级为系统阅读器
             QDesktopServices.openUrl(QUrl.fromLocalFile(pdf_path))
             return
 
@@ -1679,7 +1690,6 @@ class MainWindow(QMainWindow):
         scroll.setWidget(label)
         layout.addWidget(scroll, 1)
 
-        # 底部页码控制
         nav = QHBoxLayout()
         nav.setSpacing(8)
 
@@ -1703,12 +1713,10 @@ class MainWindow(QMainWindow):
         def render_page(page_idx):
             try:
                 page = pdf[page_idx]
-                # scale=2 提高清晰度；to_pil() 返回 PIL.Image
                 pil_image = page.render(scale=2).to_pil()
                 if pil_image.mode != "RGB":
                     pil_image = pil_image.convert("RGB")
                 raw = pil_image.tobytes("raw", "RGB")
-                # .copy() 确保 QImage 自己持有数据副本（避免 raw 被 GC）
                 qimg = QImage(
                     raw,
                     pil_image.width,
@@ -1718,7 +1726,6 @@ class MainWindow(QMainWindow):
                 ).copy()
                 pixmap = QPixmap.fromImage(qimg)
 
-                # 限制最大宽度，避免超大页撑爆内存
                 max_width = 880
                 if pixmap.width() > max_width:
                     pixmap = pixmap.scaledToWidth(max_width, Qt.SmoothTransformation)

@@ -4,35 +4,47 @@ from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_sub
 
 # ========== 静态资源 ==========
 datas = [
-    ('models/det', 'models/det'),
-    ('models/rec', 'models/rec'),
-    ('models/cls', 'models/cls'),
     ('app.ico', '.'),          # 图标打到根目录
-    ('version.json', '.'),     # v1.1.1 新增：本地版本清单（离线兜底）
+    ('version.json', '.'),     # 本地版本清单（离线兜底）
 ]
 
-binaries = []
-hiddenimports = [
-    'paddleocr', 'paddle', 'pyclipper', 'shapely', 'pypinyin',
-    'imghdr', 'skimage', 'lmdb', 'numpy',
-    'scipy.special._cdflib',  # 修复 scipy 缺少 _cdflib 的报错
+# 方案 A：RapidOCR 使用外置 ONNX 模型时，将 models 目录整体带入
+# 目录内容：models/det.onnx、models/rec.onnx、models/cls.onnx
+if os.path.isdir('models'):
+    datas.append(('models', 'models'))
 
-    # ===== v1.1.1 本项目模块 =====
+binaries = []
+
+hiddenimports = [
+    # ===== 本项目模块 =====
     'settings',
     'updater',
+    'pdf_parser',
+    'pdf_worker',
 
-    # ===== v1.1.1 openpyxl 导出 Excel =====
+    # ===== 图像 / 基础库 =====
+    'cv2',
+    'numpy',
+    'PIL',
+    'PIL.Image',
+    'PIL.ImageQt',
+
+    # ===== RapidOCR 运行时依赖 =====
+    'rapidocr_onnxruntime',
+    'onnxruntime',
+    'yaml',
+    'six',
+    'pyclipper',
+    'shapely',
+
+    # ===== openpyxl 导出 Excel =====
     'openpyxl',
     'openpyxl.cell._writer',
     'openpyxl.styles',
     'openpyxl.utils',
     'openpyxl.workbook',
 
-    # ===== v1.2.0 PDF 直读：本项目模块 =====
-    'pdf_parser',
-    'pdf_worker',
-
-    # ===== v1.2.0 PDF 直读：pdfplumber / pdfminer =====
+    # ===== PDF 直读：pdfplumber / pdfminer =====
     'pdfplumber',
     'pdfminer',
     'pdfminer.high_level',
@@ -49,9 +61,7 @@ hiddenimports = [
     'pdfminer.pdfparser',
     'pdfminer.cmapdb',
 
-    # ===== v1.2.0 PDF 直读：pdfminer 运行时依赖 =====
-    # charset_normalizer：pdfminer.six >= 20221105 使用的字符集检测
-    # chardet：兼容老版本 pdfminer.six
+    # ===== PDF 直读：pdfminer 运行时依赖 =====
     'charset_normalizer',
     'chardet',
     'cryptography',
@@ -61,42 +71,29 @@ hiddenimports = [
     'cryptography.hazmat.primitives',
     'cryptography.hazmat.primitives.ciphers',
 
-    # ===== v1.2.0 PDF 内嵌预览（pypdfium2 渲染到 QPixmap）=====
+    # ===== PDF 内嵌预览：pypdfium2 =====
     'pypdfium2',
     'pypdfium2_raw',
-    'PIL',
-    'PIL.Image',
-    'PIL.ImageQt',
 ]
 
-# ========== 核心修复：强制收集大库 ==========
-tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('paddleocr')
-datas += tmp_datas
-binaries += tmp_binaries
-hiddenimports += tmp_hiddenimports
+# ========== RapidOCR / ONNX Runtime 完整收集 ==========
+for pkg in ('rapidocr_onnxruntime', 'onnxruntime'):
+    try:
+        tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all(pkg)
+        datas += tmp_datas
+        binaries += tmp_binaries
+        hiddenimports += tmp_hiddenimports
+        print(f"[OK] collect_all({pkg})")
+    except Exception as e:
+        print(f"[WARN] collect_all({pkg}) 失败: {e}")
 
-# 收集 paddle 并【过滤掉庞大的 GPU 库】
-tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('paddle')
-datas += tmp_datas
-hiddenimports += tmp_hiddenimports
-for src, dest in tmp_binaries:
-    filename = os.path.basename(src).lower()
-    if ('paddle' in src and 'libs' in src):
-        if any(gpu_keyword in filename for gpu_keyword in ['cuda', 'cudnn', 'cublas', 'curand', 'nvrtc']):
-            continue  # 跳过 GPU 库
-    binaries.append((src, dest))
+# RapidOCR 包内可能有 config.yaml / models 等数据文件，显式再收集一次兜底
+try:
+    datas += collect_data_files('rapidocr_onnxruntime')
+except Exception as e:
+    print(f"[WARN] collect_data_files(rapidocr_onnxruntime) 失败: {e}")
 
-tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('skimage')
-datas += tmp_datas
-binaries += tmp_binaries
-hiddenimports += tmp_hiddenimports
-
-tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('imgaug')
-datas += tmp_datas
-binaries += tmp_binaries
-hiddenimports += tmp_hiddenimports
-
-# ========== v1.2.0 PDF 解析：显式收集 data / 子模块 ==========
+# ========== PDF 解析：显式收集 data / 子模块 ==========
 # pdfminer 有 cmap 数据文件（Adobe-GB1/Japan1/CNS1/Korea1 等字符映射）需要随包携带
 try:
     datas += collect_data_files('pdfminer')
@@ -119,7 +116,7 @@ try:
 except Exception:
     pass
 
-# ========== v1.2.0 PDF 内嵌预览：pypdfium2 显式收集 ==========
+# ========== PDF 内嵌预览：pypdfium2 显式收集 ==========
 # pypdfium2 自带 pdfium.dll（Windows 下是 pypdfium2_raw/pdfium.dll），必须随包
 try:
     tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('pypdfium2')
@@ -136,10 +133,10 @@ try:
     hiddenimports += tmp_hiddenimports
 except Exception as e:
     print(f"[WARN] collect_all(pypdfium2_raw) 失败: {e}")
-	
-# ========== v1.2.0 修复：cryptography / cffi / charset_normalizer 必须完整收集 ==========
-# 原因：pdfminer.six 解密带加密标记的电子发票 PDF 需要 cryptography。
-# 仅写 hiddenimports 不够，cryptography 的 _rust.pyd / .dll 必须用 collect_all 收集，
+
+# ========== 修复：cryptography / cffi / charset_normalizer 完整收集 ==========
+# pdfminer.six 解密带加密标记的电子发票 PDF 需要 cryptography。
+# cryptography 的 _rust.pyd / .dll 必须用 collect_all 收集，
 # 否则打包后解密失败，报 "No /Root object! - Is this really a PDF?"。
 for pkg in ('cryptography', 'cffi', 'charset_normalizer', 'chardet'):
     try:
@@ -149,7 +146,7 @@ for pkg in ('cryptography', 'cffi', 'charset_normalizer', 'chardet'):
         hiddenimports += tmp_hiddenimports
         print(f"[OK] collect_all({pkg})")
     except Exception as e:
-        print(f"[WARN] collect_all({pkg}) 失败: {e}")	
+        print(f"[WARN] collect_all({pkg}) 失败: {e}")
 
 a = Analysis(
     ['main.py'],
@@ -161,13 +158,21 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        # 移除科学计算不需要的庞大依赖（这些安全，可以排除）
+        # ===== 方案 A：移除 PaddleOCR / PaddlePaddle =====
+        'paddle',
+        'paddleocr',
+        'paddlepaddle',
+
+        # 移除科学计算不需要的庞大依赖
         'matplotlib', 'pandas', 'sklearn',
         'IPython', 'jupyter', 'notebook', 'tkinter',
         'modelscope', 'pytest', 'sphinx',
 
+        # RapidOCR 不需要的旧 OCR 依赖
+        'skimage', 'imgaug', 'lmdb', 'pypinyin',
+
         # 剔除完全没用到的第三方库
-        # ⚠️ v1.2.0 不能排除 chardet / charset_normalizer（pdfminer 需要）
+        # ⚠️ 不能排除 chardet / charset_normalizer / cryptography
         'pymupdf', 'fitz', 'lxml', 'Cython', 'docx',
 
         # PySide6 深度瘦身
@@ -191,9 +196,10 @@ a = Analysis(
         'PySide6.translations',
         'PySide6.QtTranslations',
 
-        # 【千万别在这里写 'paddle', 'paddleocr', 'skimage', 'numpy'】
-        # 【千万别在这里写 'chardet', 'charset_normalizer', 'cryptography'】
-        # 【千万别在这里写 'pypdfium2', 'pypdfium2_raw'】
+        # 【不要在这里写】
+        # 'rapidocr_onnxruntime', 'onnxruntime', 'numpy', 'cv2'
+        # 'chardet', 'charset_normalizer', 'cryptography'
+        # 'pypdfium2', 'pypdfium2_raw'
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
