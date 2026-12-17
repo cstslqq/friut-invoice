@@ -7,7 +7,7 @@ from typing import Optional
 
 GITCODE_REPO_URL = "https://gitcode.com/cstslqq/friut-invoice"
 DEFAULT_DOWNLOAD_URL = GITCODE_REPO_URL + "/releases"
-UPDATE_CHECK_URL = "https://raw.gitcode.com/cstslqq/friut-invoice/raw/main/version.json"
+UPDATE_CHECK_URL = "https://raw.gitcode.com/cstslqq/friut-invoice/raw/rapid-ocr/version.json"
 
 
 @dataclass

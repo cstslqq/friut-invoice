@@ -1,17 +1,27 @@
 # -*- mode: python ; coding: utf-8 -*-
 import os
-from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
+import glob
+from pathlib import Path
+from PyInstaller.utils.hooks import (
+    collect_all, collect_data_files, collect_submodules
+)
 
 # ========== 静态资源 ==========
 datas = [
-    ('app.ico', '.'),          # 图标打到根目录
-    ('version.json', '.'),     # 本地版本清单（离线兜底）
+    ('app.ico', '.'),
+    ('version.json', '.'),
 ]
 
-# 方案 A：RapidOCR 使用外置 ONNX 模型时，将 models 目录整体带入
-# 目录内容：models/det.onnx、models/rec.onnx、models/cls.onnx
+# ========== models：只带 RapidOCR 外置 onnx，不再整体带 models 目录 ==========
+# 旧 Paddle 模型（models/det、models/rec、models/cls 目录）不应进包。
 if os.path.isdir('models'):
-    datas.append(('models', 'models'))
+    for name in ('det.onnx', 'rec.onnx', 'cls.onnx'):
+        p = os.path.join('models', name)
+        if os.path.exists(p):
+            datas.append((p, 'models'))
+            print(f"[INFO] 加入外置模型: {name}")
+        else:
+            print(f"[INFO] 未找到外置模型: models/{name}（将使用 RapidOCR 内置模型）")
 
 binaries = []
 
@@ -76,25 +86,40 @@ hiddenimports = [
     'pypdfium2_raw',
 ]
 
-# ========== RapidOCR / ONNX Runtime 完整收集 ==========
-for pkg in ('rapidocr_onnxruntime', 'onnxruntime'):
-    try:
-        tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all(pkg)
-        datas += tmp_datas
-        binaries += tmp_binaries
-        hiddenimports += tmp_hiddenimports
-        print(f"[OK] collect_all({pkg})")
-    except Exception as e:
-        print(f"[WARN] collect_all({pkg}) 失败: {e}")
-
-# RapidOCR 包内可能有 config.yaml / models 等数据文件，显式再收集一次兜底
+# ========== RapidOCR：精确收集（不再 collect_all 整包） ==========
 try:
-    datas += collect_data_files('rapidocr_onnxruntime')
+    hiddenimports += collect_submodules('rapidocr_onnxruntime')
+except Exception as e:
+    print(f"[WARN] collect_submodules(rapidocr_onnxruntime) 失败: {e}")
+
+try:
+    datas += collect_data_files('rapidocr_onnxruntime', include_py_files=False)
 except Exception as e:
     print(f"[WARN] collect_data_files(rapidocr_onnxruntime) 失败: {e}")
 
+# ========== onnxruntime：精确收集模块 + capi 必要 dll ==========
+try:
+    hiddenimports += collect_submodules('onnxruntime')
+except Exception as e:
+    print(f"[WARN] collect_submodules(onnxruntime) 失败: {e}")
+
+try:
+    import onnxruntime
+    ort_pkg = Path(onnxruntime.__file__).parent
+    capi_dir = ort_pkg / 'capi'
+    print(f"[INFO] onnxruntime: {ort_pkg}")
+    if capi_dir.is_dir():
+        for f in capi_dir.iterdir():
+            name = f.name.lower()
+            if f.suffix.lower() in ('.pyd', '.dll'):
+                if name.startswith('onnxruntime_pybind11_state') or \
+                   name.startswith('onnxruntime_providers_shared'):
+                    binaries.append((str(f), 'onnxruntime/capi'))
+                    print(f"[OK] onnxruntime binary: {f.name}")
+except Exception as e:
+    print(f"[WARN] 收集 onnxruntime/capi 失败: {e}")
+
 # ========== PDF 解析：显式收集 data / 子模块 ==========
-# pdfminer 有 cmap 数据文件（Adobe-GB1/Japan1/CNS1/Korea1 等字符映射）需要随包携带
 try:
     datas += collect_data_files('pdfminer')
 except Exception as e:
@@ -110,34 +135,22 @@ try:
 except Exception as e:
     print(f"[WARN] collect_submodules(pdfplumber) 失败: {e}")
 
-# charset_normalizer 有 md__mypyc 等数据文件，保险起见也收集
 try:
     datas += collect_data_files('charset_normalizer')
 except Exception:
     pass
 
-# ========== PDF 内嵌预览：pypdfium2 显式收集 ==========
-# pypdfium2 自带 pdfium.dll（Windows 下是 pypdfium2_raw/pdfium.dll），必须随包
+# ========== PDF 内嵌预览：pypdfium2 dll ==========
 try:
-    tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('pypdfium2')
-    datas += tmp_datas
-    binaries += tmp_binaries
-    hiddenimports += tmp_hiddenimports
+    import pypdfium2_raw
+    raw_pkg = Path(pypdfium2_raw.__file__).parent
+    for f in raw_pkg.rglob('*.dll'):
+        binaries.append((str(f), 'pypdfium2_raw'))
+        print(f"[OK] pypdfium2 dll: {f.name}")
 except Exception as e:
-    print(f"[WARN] collect_all(pypdfium2) 失败: {e}")
+    print(f"[WARN] 收集 pypdfium2_raw dll 失败: {e}")
 
-try:
-    tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all('pypdfium2_raw')
-    datas += tmp_datas
-    binaries += tmp_binaries
-    hiddenimports += tmp_hiddenimports
-except Exception as e:
-    print(f"[WARN] collect_all(pypdfium2_raw) 失败: {e}")
-
-# ========== 修复：cryptography / cffi / charset_normalizer 完整收集 ==========
-# pdfminer.six 解密带加密标记的电子发票 PDF 需要 cryptography。
-# cryptography 的 _rust.pyd / .dll 必须用 collect_all 收集，
-# 否则打包后解密失败，报 "No /Root object! - Is this really a PDF?"。
+# ========== cryptography / cffi / charset_normalizer / chardet ==========
 for pkg in ('cryptography', 'cffi', 'charset_normalizer', 'chardet'):
     try:
         tmp_datas, tmp_binaries, tmp_hiddenimports = collect_all(pkg)
@@ -147,6 +160,17 @@ for pkg in ('cryptography', 'cffi', 'charset_normalizer', 'chardet'):
         print(f"[OK] collect_all({pkg})")
     except Exception as e:
         print(f"[WARN] collect_all({pkg}) 失败: {e}")
+
+# ========== VC++ 运行库 ==========
+vc_patterns = [
+    r"C:\Windows\System32\msvcp140*.dll",
+    r"C:\Windows\System32\vcruntime140*.dll",
+    r"C:\Windows\System32\concrt140.dll",
+]
+for pattern in vc_patterns:
+    for f in glob.glob(pattern):
+        binaries.append((f, '.'))
+        print(f"[OK] add VC runtime: {f}")
 
 a = Analysis(
     ['main.py'],
@@ -162,16 +186,52 @@ a = Analysis(
         'paddle',
         'paddleocr',
         'paddlepaddle',
+        'paddle.metric',
+        'paddle.distributed',
+        'paddle.fluid',
+        'paddle.nn',
+        'paddle.static',
 
-        # 移除科学计算不需要的庞大依赖
+        # RapidOCR 不需要的 Paddle 时代依赖
+        'skimage',
+        'imgaug',
+        'lmdb',
+        'pypinyin',
+
+        # RapidOCR 不需要 scipy
+        'scipy',
+        'scipy.sparse',
+        'scipy.special',
+        'scipy.ndimage',
+        'scipy.linalg',
+        'scipy.optimize',
+        'scipy.io',
+        'scipy.signal',
+
+        # 科学计算无关
         'matplotlib', 'pandas', 'sklearn',
         'IPython', 'jupyter', 'notebook', 'tkinter',
         'modelscope', 'pytest', 'sphinx',
 
-        # RapidOCR 不需要的旧 OCR 依赖
-        'skimage', 'imgaug', 'lmdb', 'pypinyin',
+        # 排除 GPU 版 onnxruntime
+        'onnxruntime_gpu',
+        'onnxruntime.capi.onnxruntime_pybind11_state_gpu',
+        'onnxruntime.tools',
+        'onnxruntime.transformers',
 
-        # 剔除完全没用到的第三方库
+        # numpy 测试/构建
+        'numpy.tests',
+        'numpy.testing',
+        'numpy.distutils',
+        'numpy.f2py',
+
+        # rapidocr 测试/文档
+        'rapidocr_onnxruntime.tests',
+        'rapidocr_onnxruntime.test',
+        'rapidocr_onnxruntime.docs',
+        'rapidocr_onnxruntime.examples',
+
+        # 无关第三方
         # ⚠️ 不能排除 chardet / charset_normalizer / cryptography
         'pymupdf', 'fitz', 'lxml', 'Cython', 'docx',
 
