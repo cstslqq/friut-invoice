@@ -55,7 +55,7 @@ Python：python>=3.10.11
 
 GUI：PySide6
 
-OCR 引擎：RapidOCR（ONNX Runtime，PP-OCR 移动端离线模型，纯 CPU 推理）
+OCR 引擎：支持 PaddleOCR / PaddlePaddle（PP-OCR 移动端离线模型） 与 RapidOCR（ONNX Runtime，PP-OCR 移动端离线模型，纯 CPU 推理）
 
 PDF 解析：pdfplumber + pypdfium2（文本层直读 + 内嵌预览）
 
