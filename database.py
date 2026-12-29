@@ -1,6 +1,7 @@
 # database.py
 import os
 import sqlite3
+import shutil
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -9,6 +10,8 @@ from pathlib import Path
 DB_PATH = None
 _db_lock = threading.Lock()
 _conn = None
+
+REVIEW_STATUSES = ("未复核", "已复核", "存疑")
 
 
 def get_db_path() -> Path:
@@ -47,8 +50,8 @@ def get_conn():
     return _conn
 
 
-def init_db():
-    """初始化表结构与索引，并执行自动清理"""
+def init_db(skip_cleanup: bool = False):
+    """初始化表结构与索引，并执行自动清理；幂等迁移 review_status 列"""
     global _conn
     try:
         with _db_lock:
@@ -72,11 +75,22 @@ def init_db():
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_invoices_no ON invoices(invoice_no)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_invoices_time ON invoices(recognized_at)")
+
+            # ===== v1.3.1 迁移：兼容旧库，新增复核状态列 =====
+            cols = [row[1] for row in conn.execute("PRAGMA table_info(invoices)").fetchall()]
+            if "review_status" not in cols:
+                conn.execute(
+                    "ALTER TABLE invoices ADD COLUMN review_status TEXT DEFAULT '未复核'"
+                )
+                # 老数据一律视为未复核
+                conn.execute(
+                    "UPDATE invoices SET review_status = '未复核' WHERE review_status IS NULL"
+                )
             conn.commit()
-        # 自动清理：默认清理 365 天前的历史记录，防止数据库无限膨胀
-        cleanup_older_than(365, auto=True)
+
+        if not skip_cleanup:
+            cleanup_older_than(365, auto=True)
     except Exception:
-        # 初始化失败时清理连接，避免后续复用坏连接
         with _db_lock:
             try:
                 if _conn is not None:
@@ -95,7 +109,6 @@ def _to_float(amount_str: str):
 
 
 def exists_invoice(invoice_no: str) -> bool:
-    """查询该发票号码是否在历史库中已存在"""
     clean_no = str(invoice_no).replace(" [⚠️长度异常]", "").strip()
     if not clean_no:
         return False
@@ -117,19 +130,20 @@ def insert_invoice(
     filename: str,
     image_path: str,
     is_low_conf: bool = False,
+    review_status: str = "未复核",
 ):
-    """写入一条识别记录"""
+    """写入一条识别记录，返回自增主键 id（用于回写复核状态）"""
     clean_no = str(invoice_no).replace(" [⚠️长度异常]", "").strip()
     amount_val = _to_float(amount_str)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with _db_lock:
         conn = get_conn()
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT INTO invoices
             (invoice_no, invoice_date, amount, amount_str, tax_no, details,
-             filename, image_path, recognized_at, is_low_conf)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             filename, image_path, recognized_at, is_low_conf, review_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 clean_no,
@@ -142,9 +156,27 @@ def insert_invoice(
                 image_path,
                 now_str,
                 1 if is_low_conf else 0,
+                review_status if review_status in REVIEW_STATUSES else "未复核",
             ),
         )
         conn.commit()
+        return cur.lastrowid
+
+
+def update_review_status(invoice_id, status: str) -> bool:
+    """按主键更新单条记录的复核状态"""
+    if status not in REVIEW_STATUSES:
+        return False
+    if invoice_id is None:
+        return False
+    with _db_lock:
+        conn = get_conn()
+        cur = conn.execute(
+            "UPDATE invoices SET review_status = ? WHERE id = ?",
+            (status, invoice_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
 
 
 def search_records(
@@ -153,7 +185,6 @@ def search_records(
     amount_str: str = "",
     limit: int = 2000,
 ):
-    """按条件搜索历史记录"""
     sql = "SELECT * FROM invoices WHERE 1=1"
     params = []
 
@@ -231,3 +262,77 @@ def get_count() -> int:
         cur = conn.execute("SELECT COUNT(*) FROM invoices")
         row = cur.fetchone()
         return row[0] if row else 0
+
+
+# ===================== v1.3.1 备份 / 恢复 =====================
+def backup_database(dst_path: str) -> Path:
+    """
+    将当前数据库安全复制到指定路径（导出备份）。
+    - 先 TRUNCATE WAL，确保所有事务已落盘到主 .db 文件
+    - 若目标文件已存在会被覆盖
+    """
+    dst = Path(dst_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    with _db_lock:
+        conn = get_conn()
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
+
+    src = get_db_path()
+    shutil.copy2(str(src), str(dst))
+    return dst
+
+
+def _validate_sqlite_file(path: Path) -> None:
+    """轻量校验：能打开且能读到 sqlite_master"""
+    try:
+        test = sqlite3.connect(str(path))
+        try:
+            test.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        finally:
+            test.close()
+    except Exception as e:
+        raise ValueError(f"不是有效的 SQLite 数据库文件：{e}")
+
+
+def restore_database(src_path: str) -> None:
+    """
+    从备份文件恢复数据库：
+    - 关闭当前连接
+    - 删除现有 .db 及 WAL 文件
+    - 复制备份到目标位置
+    - 重新初始化（不执行自动清理，完整保留备份内容）
+    """
+    global _conn
+    src = Path(src_path)
+    if not src.exists():
+        raise FileNotFoundError(f"备份文件不存在：{src_path}")
+
+    _validate_sqlite_file(src)
+
+    dst_path = get_db_path()
+
+    with _db_lock:
+        if _conn is not None:
+            try:
+                _conn.close()
+            except Exception:
+                pass
+            _conn = None
+
+        # 清理旧的 .db + WAL + SHM + journal
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            p = Path(str(dst_path) + suffix)
+            if p.exists():
+                try:
+                    p.unlink()
+                except Exception:
+                    pass
+
+        shutil.copy2(str(src), str(dst_path))
+
+    # 锁外重新初始化（skip_cleanup=True，保留备份中的全部记录）
+    init_db(skip_cleanup=True)

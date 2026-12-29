@@ -4,7 +4,6 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
-# ===== 提前加载 onnxruntime，避免与 PySide6 的 VC runtime 冲突 =====
 try:
     import onnxruntime as _ort_preload  # noqa: F401
     print(f"[Preload] onnxruntime={_ort_preload.__version__}")
@@ -18,6 +17,9 @@ import uuid
 import tempfile
 from ctypes import wintypes
 from pathlib import Path
+from datetime import datetime
+from decimal import Decimal
+from typing import NamedTuple, Optional
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
@@ -48,11 +50,24 @@ from formats import to_markdown, to_csv
 import settings
 from updater import check_for_update
 from pdf_worker import PDFWorker
+from reimbursement import (
+    classify_expense,
+    to_chinese_capital,
+    export_reimbursement,
+    normalize_reimbursement_rows,
+    CATEGORIES,
+    TEMPLATES,
+)
 
-CURRENT_VERSION = "1.3.0"
+CURRENT_VERSION = "1.3.1"
 GITCODE_REPO_URL = "https://gitcode.com/cstslqq/friut-invoice"
 
-BATCH_HEADERS = ["文件名", "发票号码/单号", "开票日期", "金额", "税号", "明细/备注", "其他字段"]
+BATCH_PAIR_HEADERS = ["发票号码/单号", "开票日期", "金额", "税号", "明细/备注"]
+BATCH_HEADERS = ["文件名"] + BATCH_PAIR_HEADERS + ["其他字段", "复核状态"]
+
+REVIEW_COL = len(BATCH_HEADERS) - 1
+REVIEW_STATUSES = ("未复核", "已复核", "存疑")
+REVIEW_CYCLE = {"未复核": "已复核", "已复核": "存疑", "存疑": "未复核"}
 
 IMAGE_EXTS = ['.png', '.jpg', '.jpeg', '.bmp', '.tiff', '.tif']
 PDF_EXTS = ['.pdf']
@@ -64,7 +79,17 @@ MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 VK_O = 0x4F
 
-# ================= 现代化 UI 样式 =================
+
+class BatchRow(NamedTuple):
+    data: list
+    is_low_conf: bool
+    is_duplicate: bool
+    is_hist_dup: bool
+    img_path: str
+    review_status: str = "未复核"
+    db_id: Optional[int] = None
+
+
 MODERN_QSS = """
 QWidget {
     font-family: "Microsoft YaHei UI", "Segoe UI", "PingFang SC", sans-serif;
@@ -152,8 +177,6 @@ QPushButton#HelpBtn {
 QPushButton#HelpBtn:hover {
     background-color: #E2E8F0;
 }
-
-/* ========== 下拉框统一现代化样式 ========== */
 QComboBox {
     background-color: #FFFFFF;
     border: 1px solid #D0D7DE;
@@ -206,8 +229,6 @@ QComboBox QAbstractItemView::item {
     min-height: 28px;
     padding: 4px 10px;
 }
-
-/* ========== SpinBox 统一现代样式 ========== */
 QSpinBox {
     background-color: #FFFFFF;
     border: 1px solid #D0D7DE;
@@ -255,7 +276,6 @@ QSpinBox::down-arrow {
     width: 10px;
     height: 10px;
 }
-
 QLineEdit {
     background-color: #FFFFFF;
     border: 1px solid #D0D7DE;
@@ -267,7 +287,6 @@ QLineEdit {
 QLineEdit:focus {
     border: 1px solid #2563EB;
 }
-
 QMenu {
     background-color: #FFFFFF;
     border: 1px solid #D0D7DE;
@@ -282,7 +301,6 @@ QMenu::item:selected {
     background-color: #DBEAFE;
     color: #1E3A8A;
 }
-
 QTableWidget {
     background-color: #FFFFFF;
     alternate-background-color: #F8FAFC;
@@ -341,7 +359,6 @@ QStatusBar {
 
 
 def build_arrow_icons():
-    """运行时生成抗锯齿箭头 PNG，避免 QSS 不支持 CSS 三角形导致出现小黑块"""
     icon_dir = Path(tempfile.gettempdir()) / "fruitinvoice_ui_icons"
     icon_dir.mkdir(parents=True, exist_ok=True)
 
@@ -437,8 +454,7 @@ class PreloadWorker(QObject):
 
 
 class UpdateCheckThread(QThread):
-    """后台检查新版本；emit 结果后线程结束，由 finished → deleteLater 自动回收"""
-    update_available = Signal(str, str, str)  # (version, download_url, release_notes)
+    update_available = Signal(str, str, str)
 
     def __init__(self, current_version: str, parent=None):
         super().__init__(parent)
@@ -446,16 +462,11 @@ class UpdateCheckThread(QThread):
 
     def run(self):
         try:
-            print(f"[UpdateCheck] 线程启动，当前版本={self.current_version}")
             info = check_for_update(self.current_version)
             if info:
-                print(f"[UpdateCheck] 发现新版本 {info.version}，准备 emit 信号")
                 self.update_available.emit(
                     info.version, info.download_url, info.release_notes
                 )
-                print("[UpdateCheck] 信号已 emit")
-            else:
-                print("[UpdateCheck] 无可用更新（远端版本 ≤ 当前，或网络/解析失败，静默）")
         except Exception as e:
             print(f"[UpdateCheck] 线程异常: {e!r}")
 
@@ -516,7 +527,7 @@ class HelpDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("水果票据 - 使用说明")
-        self.resize(620, 600)
+        self.resize(660, 680)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
 
@@ -526,53 +537,35 @@ class HelpDialog(QDialog):
         <h2 style="color:#1F2937;">🍎 水果票据 v{CURRENT_VERSION} 使用说明</h2>
 
         <p><b>1. 快速截图与识别</b><br>
-        • 使用系统截图快捷键 <code>Win + Shift + S</code> 框选发票后，回到本软件按 <code>Ctrl + V</code> 粘贴；<br>
-        • 或直接拖拽本地图片 / PDF 到左侧区域；<br>
-        • 全局快捷键 <code>Ctrl + Shift + O</code> 可随时呼出窗口并读取剪贴板截图。</p>
+        • <code>Win + Shift + S</code> 截图 → 回本软件 <code>Ctrl + V</code> 粘贴；<br>
+        • 或直接拖拽本地图片 / PDF；<br>
+        • 全局快捷键 <code>Ctrl + Shift + O</code> 呼出并读取剪贴板。</p>
 
-        <p><b>2. PDF 电子发票直读（v1.2.0 新增）</b><br>
-        • 拖入含文本层的电子发票 PDF（如全电发票），毫秒级直读，准确率极高；<br>
-        • 扫描件 PDF（无文本层）无法直读，会提示“请截图识别”，请用截图/图片方式；<br>
-        • 加密 PDF 或受单位文档加密系统保护的文件会提示具体原因；<br>
-        • 若单位安装了亿赛通 E-SafeNet / 绿盾 / IP-Guard 等透明加密系统，未加白的 FruitInvoice.exe 读到的是密文，
-        请让 IT 将 FruitInvoice.exe 加入受信任进程，或先用白名单程序另存为明文 PDF 再拖入；<br>
-        • 队列中 PDF 文件名前带 📄 图标，便于区分；<br>
-        • 全 PDF 批次不需要等待 OCR 引擎加载，直接进识别进度；<br>
-        • 双击表格中的 PDF 行可在软件内预览（支持翻页），点“用系统阅读器打开”可跳转外部程序。</p>
+        <p><b>2. 报销单导出（v1.3.1）</b><br>
+        • 识别完成后点击「导出报销单」，自动按明细归类 <b>差旅 / 交通 / 餐饮 / 办公 / 其他</b>；<br>
+        • 支持三种模板：<br>
+        &nbsp;&nbsp;① <b>标准财务报销单</b>：含部门/事由、类别小计、合计与大写、审批签字栏；<br>
+        &nbsp;&nbsp;② <b>现代明细台账式</b>：支持自动筛选/冻结窗格；<br>
+        &nbsp;&nbsp;③ <b>汇总+明细双表</b>：Sheet1 汇总、Sheet2 全字段明细，适合审计归档；<br>
+        • 在弹出窗口可逐行修改费用类别、填写制单人/部门/事由，合计与大写自动更新。</p>
 
-        <p><b>3. 批量识别与重识别（v1.2.0 新增）</b><br>
-        • 拖入多张图片/PDF 后点击“开始批量识别”，进度条显示引擎加载及识别进度；<br>
-        • 识别完成后可一键复制为 CSV / Markdown / 纯文本，或直接“导出为 Excel”；<br>
-        • 表格支持点击表头排序；除文件名外，双击单元格可直接修改错误内容；<br>
-        • <b>右键表格行</b>可“重新识别此行”或“批量重试所有失败/低置信度行”；<br>
-        • 重识别仅更新当前表格，<b>不修改历史台账</b>（如需更新台账，请到历史面板删除旧记录后重新识别）。</p>
+        <p><b>3. 复核状态与筛选（v1.3.1）</b><br>
+        • 主表格新增「复核状态」列，三态：未复核 / 已复核 / 存疑；<br>
+        • <b>双击</b>复核状态单元格循环切换；<br>
+        • <b>右键</b>可批量标记选中行，配合「复核筛选」下拉实时过滤；<br>
+        • 状态随识别写入本地 SQLite（<code>review_status</code> 列），重启后保留。</p>
 
-        <p><b>4. 重复发票预警</b><br>
-        • 黄色高亮：当前批次内发票号码重复；<br>
-        • 浅红色高亮：与本地历史库中已识别过的发票号码重复（跨批次防重）；<br>
-        • 历史记录保存在本地 <code>%AppData%/FruitInvoice/data.db</code>，可在“历史记录”面板搜索、清理、导出。</p>
+        <p><b>4. 历史台账备份与恢复（v1.3.1）</b><br>
+        • 「历史记录」面板新增「备份数据库」与「恢复数据库」；<br>
+        • 恢复将覆盖当前全部历史记录，需二次确认。</p>
 
-        <p><b>5. 自动更新与隐私</b><br>
-        启动后 2 秒内会静默 GET 一次公共仓库的 <code>version.json</code>，仅携带
-        <code>User-Agent: FruitInvoice/{CURRENT_VERSION}</code>，不包含任何用户数据；
-        超时/断网静默忽略，不弹窗。可在此处关闭自动检查。<br>
-        发现新版本时状态栏右下角会出现可点击链接；点击后打开浏览器前往下载页。</p>
+        <p><b>5. 重复发票预警</b><br>
+        • 黄色高亮：本次批次内重复；<br>
+        • 浅红色高亮：与历史库重复；<br>
+        • 历史库位于 <code>%AppData%/FruitInvoice/data.db</code>。</p>
 
-        <p><b>6. 为什么杀毒软件可能误报？</b><br>
-        本软件使用 PyInstaller 打包，并内置 RapidOCR 离线模型与大量 C++ 动态链接库（.dll），
-        部分杀毒软件可能对未签名独立程序产生误报。本软件无任何恶意代码，可断网运行验证；<br>
-        如被拦截，请添加到信任区/白名单。</p>
-
-        <p><b>7. 离线隐私声明</b><br>
-        所有图片识别、PDF 解析、结构化提取、历史记录均在您的电脑本地完成，不上传任何图片、文字或个人信息；<br>
-        除启动时静默检查版本更新外（仅 GET 公共仓库版本信息，不携带任何用户数据），软件无需联网。</p>
-
-        <p><b>8. 已知限制</b><br>
-        • 扫描件 PDF（无文本层）暂不支持自动 OCR 回退，请截图识别；<br>
-        • OFD 格式暂不支持，请先转换为 PDF 或截图识别；<br>
-        • 若单位安装了文档加密/防泄漏系统（如亿赛通 E-SafeNet、绿盾、IP-Guard 等），
-        未加白的 FruitInvoice.exe 读到的是密文，PDF 识别会失败。请让 IT 把 FruitInvoice.exe 加入加密系统受信任进程，
-        或先手动解密为明文 PDF 再拖入，也可改用截图识别。</p>
+        <p><b>6. 自动更新与隐私</b><br>
+        启动后 2 秒静默 GET 公共仓库 version.json，仅携带 <code>User-Agent: FruitInvoice/{CURRENT_VERSION}</code>，不传任何用户数据；断网静默忽略。</p>
 
         <p style="color:#64748B;">项目地址：<a href="{GITCODE_REPO_URL}">{GITCODE_REPO_URL}</a></p>
         """)
@@ -608,31 +601,254 @@ class HelpDialog(QDialog):
             info = check_for_update(CURRENT_VERSION)
             if info:
                 ret = QMessageBox.question(
-                    self,
-                    "发现新版本",
+                    self, "发现新版本",
                     f"发现新版本 v{info.version}（当前 v{CURRENT_VERSION}）\n\n"
-                    f"{info.release_notes or '无更新说明'}\n\n"
-                    f"是否打开下载页面？",
-                    QMessageBox.Yes | QMessageBox.No,
-                    QMessageBox.Yes,
+                    f"{info.release_notes or '无更新说明'}\n\n是否打开下载页面？",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
                 )
                 if ret == QMessageBox.Yes:
                     QDesktopServices.openUrl(QUrl(info.download_url))
             else:
-                QMessageBox.information(
-                    self, "检查完成",
-                    f"当前已是最新版本 v{CURRENT_VERSION}",
-                )
+                QMessageBox.information(self, "检查完成", f"当前已是最新版本 v{CURRENT_VERSION}")
         finally:
             self.btn_check_update.setEnabled(True)
             self.btn_check_update.setText("立即检查更新")
+
+
+# ===================== 报销单导出对话框 =====================
+class ReimbursementDialog(QDialog):
+    def __init__(self, batch_results, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("导出报销单")
+        self.resize(1100, 700)
+        self.batch_results = list(batch_results)
+        self.rows = []
+        self._build_rows()
+        self.init_ui()
+        self.refresh_table()
+        self._calc_summary()
+
+    def _build_rows(self):
+        raw = []
+        for br in self.batch_results:
+            data = br.data
+            raw.append({
+                "filename": data[0] if len(data) > 0 else "",
+                "invoice_no": data[1] if len(data) > 1 else "",
+                "invoice_date": data[2] if len(data) > 2 else "",
+                "amount": data[3] if len(data) > 3 else "",
+                "tax_no": data[4] if len(data) > 4 else "",
+                "detail": data[5] if len(data) > 5 else "",
+                "other": data[6] if len(data) > 6 else "",
+                "review_status": br.review_status,
+                "is_low_conf": br.is_low_conf,
+            })
+        self.rows = normalize_reimbursement_rows(raw)
+
+    def init_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        # 元信息区
+        info1 = QHBoxLayout()
+        info1.setSpacing(8)
+
+        info1.addWidget(QLabel("标题："))
+        self.inp_title = QLineEdit("费用报销单")
+        self.inp_title.setFixedWidth(170)
+        info1.addWidget(self.inp_title)
+
+        info1.addWidget(QLabel("制单人："))
+        self.inp_operator = QLineEdit("")
+        self.inp_operator.setFixedWidth(110)
+        info1.addWidget(self.inp_operator)
+
+        info1.addWidget(QLabel("部门："))
+        self.inp_department = QLineEdit("")
+        self.inp_department.setFixedWidth(130)
+        info1.addWidget(self.inp_department)
+
+        info1.addStretch()
+
+        info1.addWidget(QLabel("模板："))
+        self.cmb_template = QComboBox()
+        for code, name, _desc in TEMPLATES:
+            self.cmb_template.addItem(name, code)
+        self.cmb_template.setMinimumWidth(210)
+        self.cmb_template.currentIndexChanged.connect(self._on_template_changed)
+        info1.addWidget(self.cmb_template)
+        layout.addLayout(info1)
+
+        info2 = QHBoxLayout()
+        info2.setSpacing(8)
+        info2.addWidget(QLabel("事由："))
+        self.inp_reason = QLineEdit("")
+        self.inp_reason.setPlaceholderText("如：2026年12月差旅费报销")
+        info2.addWidget(self.inp_reason, 1)
+
+        self.lbl_template_desc = QLabel("")
+        self.lbl_template_desc.setStyleSheet("color: #64748B;")
+        info2.addWidget(self.lbl_template_desc)
+        layout.addLayout(info2)
+
+        # 汇总条
+        summary_bar = QHBoxLayout()
+        summary_bar.setSpacing(12)
+        self.lbl_total = QLabel("")
+        self.lbl_total.setStyleSheet("font-weight: bold; color: #2563EB; font-size: 14px;")
+        self.lbl_cat = QLabel("")
+        self.lbl_cat.setStyleSheet("color: #475569;")
+        summary_bar.addWidget(self.lbl_total)
+        summary_bar.addStretch()
+        summary_bar.addWidget(self.lbl_cat)
+        layout.addLayout(summary_bar)
+
+        # 表格
+        self.table = QTableWidget()
+        self.table.setColumnCount(7)
+        self.table.setHorizontalHeaderLabels([
+            "发票号码/单号", "开票日期", "费用类别（可改）", "金额",
+            "明细/备注", "复核状态", "备注/异常"
+        ])
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.verticalHeader().setVisible(False)
+        layout.addWidget(self.table, 1)
+
+        # 底部按钮
+        btn_bar = QHBoxLayout()
+        btn_bar.addStretch()
+        btn_export = QPushButton("导出为 Excel")
+        btn_export.setObjectName("ExportBtn")
+        btn_export.clicked.connect(self._export)
+        btn_cancel = QPushButton("取消")
+        btn_cancel.clicked.connect(self.reject)
+        btn_bar.addWidget(btn_export)
+        btn_bar.addWidget(btn_cancel)
+        layout.addLayout(btn_bar)
+
+        self._on_template_changed()
+
+    def _on_template_changed(self):
+        code = self.cmb_template.currentData()
+        desc = ""
+        for c, _name, d in TEMPLATES:
+            if c == code:
+                desc = d
+                break
+        self.lbl_template_desc.setText(desc)
+
+    def refresh_table(self):
+        self.table.setRowCount(len(self.rows))
+        for i, r in enumerate(self.rows):
+            self.table.setItem(i, 0, QTableWidgetItem(str(r["invoice_no"])))
+            self.table.setItem(i, 1, QTableWidgetItem(str(r["date_text"])))
+
+            combo = QComboBox()
+            combo.addItems(CATEGORIES)
+            if r["category"] in CATEGORIES:
+                combo.setCurrentText(r["category"])
+            combo.currentTextChanged.connect(partial(self._on_category_changed, i))
+            self.table.setCellWidget(i, 2, combo)
+
+            amt_item = QTableWidgetItem(f"{r['amount']:,.2f}")
+            amt_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.table.setItem(i, 3, amt_item)
+
+            self.table.setItem(i, 4, QTableWidgetItem(str(r["detail"] or "")))
+
+            status_item = QTableWidgetItem(str(r["review_status"]))
+            if r["review_status"] == "已复核":
+                status_item.setForeground(QBrush(QColor("#059669")))
+                status_item.setBackground(QBrush(QColor("#E2EFDA")))
+            elif r["review_status"] == "存疑":
+                status_item.setForeground(QBrush(QColor("#B45309")))
+                status_item.setBackground(QBrush(QColor("#FEF3C7")))
+            self.table.setItem(i, 5, status_item)
+
+            self.table.setItem(i, 6, QTableWidgetItem(str(r["notes"] or "")))
+
+        self.table.resizeColumnsToContents()
+        if self.table.columnWidth(4) > 280:
+            self.table.setColumnWidth(4, 280)
+        if self.table.columnWidth(0) > 200:
+            self.table.setColumnWidth(0, 200)
+
+    def _on_category_changed(self, idx, text):
+        if 0 <= idx < len(self.rows):
+            self.rows[idx]["category"] = text if text in CATEGORIES else "其他"
+            self._calc_summary()
+
+    def _calc_summary(self):
+        total = Decimal("0.00")
+        cat_summary = {c: [0, Decimal("0.00")] for c in CATEGORIES}
+        for r in self.rows:
+            amt = r.get("amount", Decimal("0.00"))
+            if not isinstance(amt, Decimal):
+                amt = Decimal(str(amt or 0))
+            total += amt
+            cat = r.get("category", "其他")
+            if cat not in cat_summary:
+                cat = "其他"
+            cat_summary[cat][0] += 1
+            cat_summary[cat][1] += amt
+
+        self.lbl_total.setText(
+            f"共 {len(self.rows)} 张    合计：¥{total:,.2f}    大写：{to_chinese_capital(total)}"
+        )
+        parts = [
+            f"{c} {cat_summary[c][0]}张 ¥{cat_summary[c][1]:,.2f}"
+            for c in CATEGORIES
+            if cat_summary[c][0] > 0
+        ]
+        self.lbl_cat.setText("类别小计：" + (" ｜ ".join(parts) if parts else "无"))
+
+    def _export(self):
+        code = self.cmb_template.currentData() or "standard"
+        title = self.inp_title.text().strip() or "费用报销单"
+        operator = self.inp_operator.text().strip()
+        department = self.inp_department.text().strip()
+        reason = self.inp_reason.text().strip()
+
+        default_name = f"报销单_{datetime.now().strftime('%Y%m%d')}.xlsx"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "导出报销单", default_name, "Excel 文件 (*.xlsx)"
+        )
+        if not file_path:
+            return
+
+        try:
+            summary = export_reimbursement(
+                file_path,
+                self.rows,
+                title=title,
+                operator=operator,
+                department=department,
+                reason=reason,
+                template=code,
+            )
+            tmpl_name = {c: n for c, n, _ in TEMPLATES}.get(code, code)
+            QMessageBox.information(
+                self,
+                "成功",
+                f"已按「{tmpl_name}」导出：\n{file_path}\n\n"
+                f"共 {summary['count']} 张\n"
+                f"合计：¥{summary['total']:,.2f}\n"
+                f"大写：{summary['capital']}",
+            )
+            self.accept()
+        except Exception as e:
+            QMessageBox.critical(self, "导出失败", str(e))
 
 
 class HistoryDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("历史识别台账")
-        self.resize(1080, 660)
+        self.resize(1120, 680)
         self.records = []
         self.init_ui()
         self.load_data()
@@ -670,7 +886,10 @@ class HistoryDialog(QDialog):
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.headers = ["ID", "识别时间", "发票号码", "开票日期", "金额", "税号", "明细/备注", "文件名"]
+        self.headers = [
+            "ID", "识别时间", "发票号码", "开票日期", "金额",
+            "税号", "明细/备注", "文件名", "复核状态"
+        ]
         self.table.setColumnCount(len(self.headers))
         self.table.setHorizontalHeaderLabels(self.headers)
         self.table.horizontalHeader().setStretchLastSection(True)
@@ -684,6 +903,12 @@ class HistoryDialog(QDialog):
         btn_export = QPushButton("导出当前结果为 Excel")
         btn_export.setObjectName("ExportBtn")
         btn_export.clicked.connect(self.export_excel)
+
+        btn_backup = QPushButton("备份数据库")
+        btn_backup.clicked.connect(self.backup_db)
+
+        btn_restore = QPushButton("恢复数据库")
+        btn_restore.clicked.connect(self.restore_db)
 
         self.spin_days = QSpinBox()
         self.spin_days.setRange(1, 3650)
@@ -703,6 +928,8 @@ class HistoryDialog(QDialog):
         btn_close.clicked.connect(self.accept)
 
         bottom_bar.addWidget(btn_export)
+        bottom_bar.addWidget(btn_backup)
+        bottom_bar.addWidget(btn_restore)
         bottom_bar.addStretch()
         bottom_bar.addWidget(QLabel("清理早于"))
         bottom_bar.addWidget(self.spin_days)
@@ -737,9 +964,16 @@ class HistoryDialog(QDialog):
                 rec.get("tax_no", ""),
                 rec.get("details", ""),
                 rec.get("filename", ""),
+                rec.get("review_status", "未复核"),
             ]
             for j, val in enumerate(values):
-                self.table.setItem(i, j, QTableWidgetItem(str(val)))
+                item = QTableWidgetItem(str(val))
+                if j == 8:
+                    if val == "已复核":
+                        item.setForeground(QBrush(QColor("#059669")))
+                    elif val == "存疑":
+                        item.setBackground(QBrush(QColor("#FEF3C7")))
+                self.table.setItem(i, j, item)
         self.table.resizeColumnsToContents()
         detail_col = self.headers.index("明细/备注")
         if self.table.columnWidth(detail_col) > 260:
@@ -764,7 +998,7 @@ class HistoryDialog(QDialog):
             ws.title = "历史台账"
             export_headers = [
                 "ID", "识别时间", "发票号码", "开票日期", "金额",
-                "税号", "明细/备注", "文件名", "图片路径"
+                "税号", "明细/备注", "文件名", "复核状态", "图片路径"
             ]
             ws.append(export_headers)
 
@@ -790,6 +1024,7 @@ class HistoryDialog(QDialog):
                     rec.get("tax_no", ""),
                     rec.get("details", ""),
                     rec.get("filename", ""),
+                    rec.get("review_status", "未复核"),
                     rec.get("image_path", ""),
                 ])
                 for cell in ws[ws.max_row]:
@@ -804,6 +1039,58 @@ class HistoryDialog(QDialog):
             QMessageBox.information(self, "成功", f"已导出至：\n{file_path}")
         except Exception as e:
             QMessageBox.critical(self, "导出失败", str(e))
+
+    def backup_db(self):
+        default_name = f"FruitInvoice_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "导出数据库备份", default_name, "SQLite 数据库 (*.db)"
+        )
+        if not file_path:
+            return
+        try:
+            db.backup_database(file_path)
+            size_kb = Path(file_path).stat().st_size / 1024
+            QMessageBox.information(
+                self, "备份成功",
+                f"数据库已备份至：\n{file_path}\n\n大小：{size_kb:,.1f} KB"
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "备份失败", str(e))
+
+    def restore_db(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "选择数据库备份文件", "", "SQLite 数据库 (*.db)"
+        )
+        if not file_path:
+            return
+
+        ret1 = QMessageBox.warning(
+            self, "危险操作",
+            f"恢复将覆盖当前所有历史记录！\n\n"
+            f"备份来源：{file_path}\n\n"
+            f"确定继续吗？此操作不可撤销！",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if ret1 != QMessageBox.Yes:
+            return
+
+        ret2 = QMessageBox.warning(
+            self, "请再次确认",
+            "当前全部历史记录将被清除并替换为备份内容。\n\n最后一次确认，继续？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if ret2 != QMessageBox.Yes:
+            return
+
+        try:
+            db.restore_database(file_path)
+            self.load_data()
+            QMessageBox.information(
+                self, "恢复成功",
+                "数据库已恢复，历史记录已刷新。\n\n如打开较久前备份，数据会被完整还原。"
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "恢复失败", str(e))
 
     def cleanup_days(self):
         days = self.spin_days.value()
@@ -863,7 +1150,6 @@ class MainWindow(QMainWindow):
         self.total_tasks = 0
         self.completed_tasks = 0
 
-        # v1.2.0 新增：批量与重识别状态标志
         self._batch_running = False
         self._re_recognizing = 0
 
@@ -900,9 +1186,7 @@ class MainWindow(QMainWindow):
 
         self.preload_thread.start()
 
-    # ================= 自动更新检测 =================
     def init_update_ui(self):
-        """状态栏右侧永久更新提示 Label（初始隐藏，发现新版才显示）"""
         self._latest_update_url = GITCODE_REPO_URL + "/releases"
         self.update_label = QLabel("")
         self.update_label.setVisible(False)
@@ -917,18 +1201,14 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl(self._latest_update_url))
 
     def schedule_update_check(self):
-        """延迟 2 秒启动，避免阻塞首屏；使用显式 QTimer 保存到 self"""
         auto = settings.get("auto_check_update", True)
-        print(f"[UpdateCheck] auto_check_update={auto}，settings 路径={settings.get_settings_path()}")
         if not auto:
-            print("[UpdateCheck] 自动检查已在设置中关闭，跳过")
             return
         self._update_timer = QTimer(self)
         self._update_timer.setSingleShot(True)
         self._update_timer.setInterval(2000)
         self._update_timer.timeout.connect(self.start_update_check)
         self._update_timer.start()
-        print("[UpdateCheck] 已安排 2 秒后自动检查更新")
 
     def start_update_check(self):
         self.update_thread = UpdateCheckThread(CURRENT_VERSION, self)
@@ -937,33 +1217,21 @@ class MainWindow(QMainWindow):
         self.update_thread.start()
 
     def on_update_check_result(self, version, download_url, release_notes):
-        print(f"[UpdateCheck] 主线程收到更新信号：v{version}")
         self._latest_update_url = download_url or (GITCODE_REPO_URL + "/releases")
-
         self.update_label.setText(f"✨ 发现新版本 v{version}（当前 v{CURRENT_VERSION}）")
         self.update_label.setToolTip(
             f"点击前往下载\n{release_notes}" if release_notes else "点击前往下载"
         )
         self.update_label.setVisible(True)
-        self.update_label.show()
-
         try:
             self.tray_icon.showMessage(
                 "✨ 发现新版本",
-                f"水果票据 v{version} 已发布（当前 v{CURRENT_VERSION}）\n"
-                f"点击状态栏右下角链接前往下载",
-                QSystemTrayIcon.Information,
-                6000,
+                f"水果票据 v{version} 已发布（当前 v{CURRENT_VERSION}）",
+                QSystemTrayIcon.Information, 6000,
             )
-        except Exception as e:
-            print(f"[UpdateCheck] tray_icon.showMessage 失败: {e!r}")
+        except Exception:
+            pass
 
-        self.statusBar().showMessage(
-            f"✨ 发现新版本 v{version}（当前 v{CURRENT_VERSION}），点击右下角链接前往下载",
-            8000,
-        )
-
-    # ================= 主界面 =================
     def init_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
@@ -1005,15 +1273,12 @@ class MainWindow(QMainWindow):
 
         progress_layout = QHBoxLayout()
         progress_layout.setSpacing(10)
-
         self.lbl_status = QLabel("")
         self.lbl_status.setVisible(False)
-
         self.progress_bar = QProgressBar()
         self.progress_bar.setAlignment(Qt.AlignCenter)
         self.progress_bar.setFormat("")
         self.progress_bar.setVisible(False)
-
         progress_layout.addWidget(self.lbl_status)
         progress_layout.addWidget(self.progress_bar, 1)
         root.addLayout(progress_layout)
@@ -1051,8 +1316,19 @@ class MainWindow(QMainWindow):
         self.lbl_fmt = QLabel("导出格式：")
         self.fmt = QComboBox()
         self.fmt.addItems(["CSV (Excel友好)", "Markdown 表格", "纯文本"])
-        self.fmt.setMinimumWidth(160)
+        self.fmt.setMinimumWidth(150)
         self.fmt.currentIndexChanged.connect(self.refresh_preview)
+
+        self.lbl_filter = QLabel("复核：")
+        self.review_filter = QComboBox()
+        self.review_filter.addItems(["全部", "未复核", "已复核", "存疑"])
+        self.review_filter.setMinimumWidth(90)
+        self.review_filter.currentIndexChanged.connect(self.refresh_preview)
+
+        self.btn_reimburse = QPushButton("导出报销单")
+        self.btn_reimburse.setObjectName("ExportBtn")
+        self.btn_reimburse.clicked.connect(self.open_reimbursement_dialog)
+        self.btn_reimburse.setEnabled(False)
 
         self.btn_copy = QPushButton("一键复制结果")
         self.btn_copy.setObjectName("CopyBtn")
@@ -1066,7 +1342,11 @@ class MainWindow(QMainWindow):
 
         out_bar.addWidget(self.lbl_fmt)
         out_bar.addWidget(self.fmt)
+        out_bar.addSpacing(8)
+        out_bar.addWidget(self.lbl_filter)
+        out_bar.addWidget(self.review_filter)
         out_bar.addStretch()
+        out_bar.addWidget(self.btn_reimburse)
         out_bar.addWidget(self.btn_export)
         out_bar.addWidget(self.btn_copy)
         right_layout.addLayout(out_bar)
@@ -1074,6 +1354,7 @@ class MainWindow(QMainWindow):
         self.table = QTableWidget()
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setEditTriggers(
             QAbstractItemView.DoubleClicked
             | QAbstractItemView.EditKeyPressed
@@ -1082,9 +1363,8 @@ class MainWindow(QMainWindow):
         self.table.setSortingEnabled(True)
         self.table.horizontalHeader().setSortIndicator(-1, Qt.AscendingOrder)
         self.table.horizontalHeader().setSectionsClickable(True)
-        self.table.itemDoubleClicked.connect(self.show_original_image)
+        self.table.itemDoubleClicked.connect(self.on_table_double_click)
         self.table.itemChanged.connect(self.on_item_changed)
-        # v1.2.0 新增：右键菜单
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_table_context_menu)
         right_layout.addWidget(self.table, 1)
@@ -1135,7 +1415,6 @@ class MainWindow(QMainWindow):
         self.paste_from_clipboard()
 
     def closeEvent(self, event):
-        # 等待更新检查线程结束
         t = getattr(self, "update_thread", None)
         if t is not None and t.isRunning():
             t.wait(3000)
@@ -1144,15 +1423,13 @@ class MainWindow(QMainWindow):
             self.tray_icon.showMessage(
                 "水果票据",
                 "已最小化到托盘，按 Ctrl+Shift+O 可快速呼出截图识别。",
-                QSystemTrayIcon.Information,
-                3000
+                QSystemTrayIcon.Information, 3000
             )
             event.ignore()
         else:
             event.accept()
 
     def cleanup(self):
-        """程序真正退出时调用，关闭线程池，避免后台 worker 未回收"""
         try:
             self.executor.shutdown(wait=True, cancel_futures=True)
         except Exception:
@@ -1165,29 +1442,24 @@ class MainWindow(QMainWindow):
                 pass
 
     def open_help(self):
-        dlg = HelpDialog(self)
-        dlg.exec()
+        HelpDialog(self).exec()
 
     def open_history(self):
         if not self.db_enabled:
             QMessageBox.warning(
-                self,
-                "历史记录不可用",
+                self, "历史记录不可用",
                 "本地数据库初始化失败，历史记录功能已禁用。\n识别、复制与导出 Excel 不受影响。"
             )
             return
         try:
-            dlg = HistoryDialog(self)
-            dlg.exec()
+            HistoryDialog(self).exec()
         except Exception as e:
             self.db_enabled = False
             QMessageBox.warning(
-                self,
-                "历史记录不可用",
+                self, "历史记录不可用",
                 f"读取历史数据库失败，已禁用历史功能。\n{e}"
             )
 
-    # ================= 队列管理 =================
     def add_images_to_queue(self, paths):
         for p in paths:
             if p == "clipboard":
@@ -1215,6 +1487,7 @@ class MainWindow(QMainWindow):
             self.table.setColumnCount(0)
             self.btn_copy.setEnabled(False)
             self.btn_export.setEnabled(False)
+            self.btn_reimburse.setEnabled(False)
 
     def remove_selected_from_queue(self):
         for item in self.list_queue.selectedItems():
@@ -1235,6 +1508,7 @@ class MainWindow(QMainWindow):
         self.btn_ocr.setEnabled(False)
         self.btn_copy.setEnabled(False)
         self.btn_export.setEnabled(False)
+        self.btn_reimburse.setEnabled(False)
         self.progress_bar.setVisible(False)
         self.lbl_status.setVisible(False)
 
@@ -1248,7 +1522,6 @@ class MainWindow(QMainWindow):
         if paths:
             self.add_images_to_queue(paths)
 
-    # ================= 文件名展示辅助 =================
     @staticmethod
     def _display_filename(img_path: str, is_low_conf: bool = False, is_failed: bool = False) -> str:
         basename = os.path.basename(img_path)
@@ -1259,7 +1532,6 @@ class MainWindow(QMainWindow):
             return f"⚠️ 📄 {basename}" if is_low_conf else f"📄 {basename}"
         return f"⚠️ {basename}" if is_low_conf else basename
 
-    # ================= 批量识别 =================
     def start_batch_ocr(self):
         if not self.image_queue:
             return
@@ -1270,7 +1542,7 @@ class MainWindow(QMainWindow):
         self.btn_load.setEnabled(False)
         self.btn_copy.setEnabled(False)
         self.btn_export.setEnabled(False)
-        # v1.2.0：批量识别期间禁用右键菜单，避免状态冲突
+        self.btn_reimburse.setEnabled(False)
         self.table.setContextMenuPolicy(Qt.NoContextMenu)
 
         self.batch_results.clear()
@@ -1290,7 +1562,6 @@ class MainWindow(QMainWindow):
         self.total_tasks = len(self.image_queue)
         self.completed_tasks = 0
 
-        # 全 PDF 批次不需要等 OCR 引擎加载
         all_pdf = all(p.lower().endswith(".pdf") for p in self.image_queue)
         if all_pdf or OCRWorker._ocr_instance is not None:
             self.progress_bar.setRange(0, self.total_tasks)
@@ -1318,6 +1589,16 @@ class MainWindow(QMainWindow):
             self.workers.append(worker)
             self.executor.submit(worker.run)
 
+    def _build_row_data(self, img_path, pairs, is_low_conf, review_status="未复核"):
+        row_data = [self._display_filename(img_path, is_low_conf=is_low_conf)]
+        pair_dict = dict(pairs)
+        for header in BATCH_PAIR_HEADERS:
+            row_data.append(pair_dict.get(header, ""))
+        other_items = [f"{k}:{v}" for k, v in pairs if k not in BATCH_PAIR_HEADERS]
+        row_data.append("; ".join(other_items))
+        row_data.append(review_status)
+        return row_data
+
     def on_single_ocr_done(self, raw_result):
         index = raw_result.get("index", 0)
         img_path = self.image_queue[index]
@@ -1325,23 +1606,15 @@ class MainWindow(QMainWindow):
         source = raw_result.get("source", "ocr")
 
         pairs = structure_text(raw_result["data"])
-        row_data = [filename]
 
-        # PDF 文本层置信度满分，不标低置信度
         if source == "pdf_text":
             is_low_conf = False
         else:
             is_low_conf = raw_result.get("avg_score", 1.0) < 0.85
 
-        row_data[0] = self._display_filename(img_path, is_low_conf=is_low_conf)
+        row_data = self._build_row_data(img_path, pairs, is_low_conf, "未复核")
 
         pair_dict = dict(pairs)
-        for header in BATCH_HEADERS[1:-1]:
-            row_data.append(pair_dict.get(header, ""))
-
-        other_items = [f"{k}:{v}" for k, v in pairs if k not in BATCH_HEADERS[1:-1]]
-        row_data.append("; ".join(other_items))
-
         invoice_no_raw = pair_dict.get("发票号码/单号", "")
         clean_no = invoice_no_raw.replace(" [⚠️长度异常]", "").strip()
 
@@ -1366,9 +1639,10 @@ class MainWindow(QMainWindow):
                                 f"⚠️ 发现历史重复报销发票：{clean_no}", 5000
                             )
 
+        db_id = None
         if self.db_enabled:
             try:
-                db.insert_invoice(
+                db_id = db.insert_invoice(
                     invoice_no=clean_no,
                     invoice_date=pair_dict.get("开票日期", ""),
                     amount_str=pair_dict.get("金额", ""),
@@ -1377,13 +1651,22 @@ class MainWindow(QMainWindow):
                     filename=filename,
                     image_path=img_path,
                     is_low_conf=is_low_conf,
+                    review_status="未复核",
                 )
             except Exception as e:
                 print("写入历史数据库失败，已禁用历史功能:", e)
                 self.db_enabled = False
 
         is_duplicate = is_batch_dup or is_hist_dup
-        self.results_dict[index] = (row_data, is_low_conf, is_duplicate, is_hist_dup, img_path)
+        self.results_dict[index] = BatchRow(
+            data=row_data,
+            is_low_conf=is_low_conf,
+            is_duplicate=is_duplicate,
+            is_hist_dup=is_hist_dup,
+            img_path=img_path,
+            review_status="未复核",
+            db_id=db_id,
+        )
 
         self.completed_tasks += 1
 
@@ -1401,12 +1684,14 @@ class MainWindow(QMainWindow):
     def on_single_ocr_error(self, msg, index):
         img_path = self.image_queue[index]
         display_name = self._display_filename(img_path, is_failed=True)
-        self.results_dict[index] = (
-            [display_name, "识别失败", "", "", "", "", msg],
-            True,
-            False,
-            False,
-            img_path,
+        self.results_dict[index] = BatchRow(
+            data=[display_name, "识别失败", "", "", "", "", msg, "未复核"],
+            is_low_conf=True,
+            is_duplicate=False,
+            is_hist_dup=False,
+            img_path=img_path,
+            review_status="未复核",
+            db_id=None,
         )
 
         self.completed_tasks += 1
@@ -1423,7 +1708,6 @@ class MainWindow(QMainWindow):
 
     def on_batch_finished(self):
         self._batch_running = False
-        # v1.2.0：恢复右键菜单
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.statusBar().showMessage("批量识别完成！", 5000)
         self.btn_ocr.setEnabled(True)
@@ -1431,6 +1715,7 @@ class MainWindow(QMainWindow):
         self.btn_load.setEnabled(True)
         self.btn_copy.setEnabled(True)
         self.btn_export.setEnabled(True)
+        self.btn_reimburse.setEnabled(True)
         self.progress_bar.setVisible(False)
         self.lbl_status.setVisible(False)
 
@@ -1440,8 +1725,8 @@ class MainWindow(QMainWindow):
 
         self.refresh_preview()
 
-        hist_dups = sum(1 for r in self.batch_results if r[3])
-        batch_dups = sum(1 for r in self.batch_results if r[2] and not r[3])
+        hist_dups = sum(1 for r in self.batch_results if r.is_hist_dup)
+        batch_dups = sum(1 for r in self.batch_results if r.is_duplicate and not r.is_hist_dup)
         if hist_dups > 0 or batch_dups > 0:
             parts = []
             if hist_dups > 0:
@@ -1449,10 +1734,16 @@ class MainWindow(QMainWindow):
             if batch_dups > 0:
                 parts.append(f"{batch_dups} 张本次批次内重复发票（浅黄色高亮）")
             QMessageBox.warning(
-                self,
-                "重复发票警告",
+                self, "重复发票警告",
                 "发现 " + "，".join(parts) + "！\n请在表格中核对高亮行。",
             )
+
+    def _apply_review_cell_style(self, item, status):
+        if status == "已复核":
+            item.setForeground(QBrush(QColor("#059669")))
+        elif status == "存疑":
+            item.setBackground(QBrush(QColor("#FEF3C7")))
+        item.setToolTip("双击切换：未复核 → 已复核 → 存疑")
 
     def refresh_preview(self):
         if not self.batch_results:
@@ -1461,41 +1752,58 @@ class MainWindow(QMainWindow):
         self.table.setVisible(True)
         self.text_preview.setVisible(False)
 
+        filter_status = (
+            self.review_filter.currentText() if hasattr(self, "review_filter") else "全部"
+        )
+
+        visible_indices = []
+        for idx, br in enumerate(self.batch_results):
+            if filter_status == "全部" or br.review_status == filter_status:
+                visible_indices.append(idx)
+
         self.table.blockSignals(True)
         self.table.setSortingEnabled(False)
         self.table.clearContents()
         self.table.setColumnCount(len(BATCH_HEADERS))
         self.table.setHorizontalHeaderLabels(BATCH_HEADERS)
-        self.table.setRowCount(len(self.batch_results))
+        self.table.setRowCount(len(visible_indices))
 
-        for row_idx, (row, is_low_conf, is_duplicate, is_hist_dup, img_path) in enumerate(self.batch_results):
+        for row_idx, source_idx in enumerate(visible_indices):
+            br = self.batch_results[source_idx]
+            row = br.data
             for j, cell in enumerate(row):
-                if BATCH_HEADERS[j] == "金额":
+                header = BATCH_HEADERS[j]
+                if header == "金额":
                     item = SortableTableWidgetItem(str(cell), parse_amount_sort_key(cell))
-                elif BATCH_HEADERS[j] == "开票日期":
+                elif header == "开票日期":
                     item = SortableTableWidgetItem(str(cell), parse_date_sort_key(cell))
                 else:
                     item = SortableTableWidgetItem(str(cell), str(cell))
 
-                if is_hist_dup:
+                if br.is_hist_dup:
                     item.setBackground(QBrush(QColor("#FFCCCC")))
                     font = item.font()
                     font.setBold(True)
                     item.setFont(font)
-                elif is_duplicate:
+                elif br.is_duplicate:
                     item.setBackground(QBrush(QColor("#FFF2CC")))
                     font = item.font()
                     font.setBold(True)
                     item.setFont(font)
 
-                if is_low_conf:
+                if br.is_low_conf:
                     item.setForeground(Qt.red)
 
+                if header == "复核状态":
+                    self._apply_review_cell_style(item, br.review_status)
+
                 if j == 0:
-                    item.setData(Qt.UserRole, img_path)
+                    item.setData(Qt.UserRole, br.img_path)
+                    item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                if header == "复核状态":
                     item.setFlags(item.flags() & ~Qt.ItemIsEditable)
 
-                item.setData(Qt.UserRole + 1, row_idx)
+                item.setData(Qt.UserRole + 1, source_idx)
                 item.setData(Qt.UserRole + 2, j)
                 self.table.setItem(row_idx, j, item)
 
@@ -1510,29 +1818,77 @@ class MainWindow(QMainWindow):
 
         self.btn_copy.setEnabled(True)
         self.btn_export.setEnabled(True)
+        self.btn_reimburse.setEnabled(True)
 
     def on_item_changed(self, item):
         col = item.column()
+        if col == REVIEW_COL:
+            return
         idx = item.data(Qt.UserRole + 1)
         if idx is None or not (0 <= idx < len(self.batch_results)):
             return
-        row_tuple = self.batch_results[idx]
-        row_data = list(row_tuple[0])
+        br = self.batch_results[idx]
+        row_data = list(br.data)
         if col < len(row_data):
             row_data[col] = item.text().strip()
-        self.batch_results[idx] = (
-            row_data,
-            row_tuple[1],
-            row_tuple[2],
-            row_tuple[3],
-            row_tuple[4],
-        )
+        self.batch_results[idx] = br._replace(data=row_data)
         self.statusBar().showMessage("已手动修改单元格内容，复制/导出将使用修改后的值", 3000)
+
+    def on_table_double_click(self, item):
+        col = item.column()
+        if col == REVIEW_COL:
+            idx = item.data(Qt.UserRole + 1)
+            if idx is not None and 0 <= idx < len(self.batch_results):
+                current = self.batch_results[idx].review_status
+                next_status = REVIEW_CYCLE.get(current, "未复核")
+                self._set_review_status_by_idx(idx, next_status)
+                self.refresh_preview()
+            return
+        self.show_original_image(item)
+
+    def _set_review_status_by_idx(self, idx, status):
+        if status not in REVIEW_STATUSES:
+            return
+        br = self.batch_results[idx]
+        if br.review_status == status:
+            return
+        self.batch_results[idx] = br._replace(review_status=status)
+        if br.db_id is not None and self.db_enabled:
+            try:
+                db.update_review_status(br.db_id, status)
+            except Exception as e:
+                print(f"更新复核状态失败: {e}")
+
+    def _batch_set_review_status(self, status):
+        selected_rows = sorted({item.row() for item in self.table.selectedItems()})
+        if not selected_rows:
+            return
+        changed = 0
+        for r in selected_rows:
+            item0 = self.table.item(r, 0)
+            if item0 is None:
+                continue
+            idx = item0.data(Qt.UserRole + 1)
+            if idx is None or not (0 <= idx < len(self.batch_results)):
+                continue
+            br = self.batch_results[idx]
+            if br.review_status == status:
+                continue
+            self.batch_results[idx] = br._replace(review_status=status)
+            if br.db_id is not None and self.db_enabled:
+                try:
+                    db.update_review_status(br.db_id, status)
+                except Exception as e:
+                    print(f"更新复核状态失败: {e}")
+            changed += 1
+        if changed > 0:
+            self.refresh_preview()
+            self.statusBar().showMessage(f"已将 {changed} 行标记为「{status}」", 3000)
 
     def copy_result(self):
         import pyperclip
         mode = self.fmt.currentText()
-        data_only = [row[0] for row in self.batch_results]
+        data_only = [br.data for br in self.batch_results]
 
         if mode == "CSV (Excel友好)":
             text = to_csv([BATCH_HEADERS] + data_only)
@@ -1576,16 +1932,16 @@ class MainWindow(QMainWindow):
             hist_fill = PatternFill(start_color="FFCCCC", end_color="FFCCCC", fill_type="solid")
             batch_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
 
-            for row_data, is_low_conf, is_duplicate, is_hist_dup, _ in self.batch_results:
-                ws.append(row_data)
+            for br in self.batch_results:
+                ws.append(br.data)
                 row_idx = ws.max_row
                 for cell in ws[row_idx]:
                     cell.border = border
-                    if is_hist_dup:
+                    if br.is_hist_dup:
                         cell.fill = hist_fill
-                    elif is_duplicate:
+                    elif br.is_duplicate:
                         cell.fill = batch_fill
-                    if is_low_conf:
+                    if br.is_low_conf:
                         cell.font = Font(color="FF0000")
 
             for col in ws.columns:
@@ -1605,7 +1961,13 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "导出失败", f"写入 Excel 时发生错误：\n{str(e)}")
 
-    # ================= v1.2.0 双击预览：图片 / PDF =================
+    def open_reimbursement_dialog(self):
+        if not self.batch_results:
+            QMessageBox.information(self, "提示", "还没有识别结果")
+            return
+        dlg = ReimbursementDialog(self.batch_results, self)
+        dlg.exec()
+
     def show_original_image(self, item):
         if item.column() != 0:
             return
@@ -1615,7 +1977,6 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "错误", "未找到原始文件，可能已被移动或删除。")
             return
 
-        # v1.2.0：PDF 在软件内预览（与图片一致）
         if img_path.lower().endswith(".pdf"):
             self._show_pdf_preview(img_path)
             return
@@ -1642,10 +2003,6 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def _show_pdf_preview(self, pdf_path):
-        """
-        在软件内预览 PDF：第一页默认显示，支持翻页，可一键跳转系统阅读器。
-        依赖 pypdfium2。
-        """
         try:
             import pypdfium2 as pdfium
         except ImportError:
@@ -1659,8 +2016,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self, "错误",
                 f"打开 PDF 失败：{e}\n\n"
-                "如文件被单位文档加密系统（如亿赛通 E-SafeNet）透明加密，"
-                "请先用白名单程序打开或让 IT 将 FruitInvoice.exe 加入受信任进程。"
+                "如文件被单位文档加密系统透明加密，请先用白名单程序打开或让 IT 将 FruitInvoice.exe 加入受信任进程。"
             )
             return
 
@@ -1673,9 +2029,7 @@ class MainWindow(QMainWindow):
             return
 
         dialog = QDialog(self)
-        dialog.setWindowTitle(
-            f"查看 PDF - {os.path.basename(pdf_path)}（共 {num_pages} 页）"
-        )
+        dialog.setWindowTitle(f"查看 PDF - {os.path.basename(pdf_path)}（共 {num_pages} 页）")
         dialog.resize(920, 720)
 
         layout = QVBoxLayout(dialog)
@@ -1692,7 +2046,6 @@ class MainWindow(QMainWindow):
 
         nav = QHBoxLayout()
         nav.setSpacing(8)
-
         btn_prev = QPushButton("◀ 上一页")
         lbl_page = QLabel("")
         lbl_page.setAlignment(Qt.AlignCenter)
@@ -1700,7 +2053,6 @@ class MainWindow(QMainWindow):
         btn_next = QPushButton("下一页 ▶")
         btn_external = QPushButton("用系统阅读器打开")
         btn_external.setObjectName("PrimaryBtn")
-
         nav.addWidget(btn_prev)
         nav.addWidget(lbl_page, 1)
         nav.addWidget(btn_next)
@@ -1725,14 +2077,11 @@ class MainWindow(QMainWindow):
                     QImage.Format_RGB888,
                 ).copy()
                 pixmap = QPixmap.fromImage(qimg)
-
                 max_width = 880
                 if pixmap.width() > max_width:
                     pixmap = pixmap.scaledToWidth(max_width, Qt.SmoothTransformation)
-
                 label.setPixmap(pixmap)
                 label.adjustSize()
-
                 state["page"] = page_idx
                 lbl_page.setText(f"{page_idx + 1} / {num_pages}")
                 btn_prev.setEnabled(page_idx > 0)
@@ -1741,22 +2090,13 @@ class MainWindow(QMainWindow):
                 label.setText(f"渲染失败：{e}")
                 label.adjustSize()
 
-        def go_prev():
-            if state["page"] > 0:
-                render_page(state["page"] - 1)
-
-        def go_next():
-            if state["page"] < num_pages - 1:
-                render_page(state["page"] + 1)
-
-        btn_prev.clicked.connect(go_prev)
-        btn_next.clicked.connect(go_next)
+        btn_prev.clicked.connect(lambda: render_page(max(0, state["page"] - 1)))
+        btn_next.clicked.connect(lambda: render_page(min(num_pages - 1, state["page"] + 1)))
         btn_external.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(pdf_path))
         )
 
         render_page(0)
-
         try:
             dialog.exec()
         finally:
@@ -1765,7 +2105,15 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
-    # ================= v1.2.0 右键菜单与单行重识别 =================
+    def _show_selected_original(self):
+        items = self.table.selectedItems()
+        if not items:
+            return
+        row = items[0].row()
+        item0 = self.table.item(row, 0)
+        if item0:
+            self.show_original_image(item0)
+
     def _show_table_context_menu(self, pos):
         if self.table.rowCount() == 0:
             return
@@ -1775,9 +2123,11 @@ class MainWindow(QMainWindow):
         item = self.table.itemAt(pos)
         if item is None:
             return
-        self.table.selectRow(item.row())
 
-        row0_item = self.table.item(item.row(), 0)
+        current_row = item.row()
+        current_selected_rows = {it.row() for it in self.table.selectedItems()}
+        if current_row not in current_selected_rows:
+            self.table.selectRow(current_row)
 
         menu = QMenu(self)
         act_re = QAction("🔄 重新识别此行", self)
@@ -1790,16 +2140,28 @@ class MainWindow(QMainWindow):
 
         menu.addSeparator()
 
+        sub_review = menu.addMenu("☑ 标记复核状态")
+        act_mark_reviewed = QAction("已复核", self)
+        act_mark_reviewed.triggered.connect(lambda: self._batch_set_review_status("已复核"))
+        sub_review.addAction(act_mark_reviewed)
+
+        act_mark_unreviewed = QAction("未复核", self)
+        act_mark_unreviewed.triggered.connect(lambda: self._batch_set_review_status("未复核"))
+        sub_review.addAction(act_mark_unreviewed)
+
+        act_mark_doubt = QAction("存疑", self)
+        act_mark_doubt.triggered.connect(lambda: self._batch_set_review_status("存疑"))
+        sub_review.addAction(act_mark_doubt)
+
+        menu.addSeparator()
+
         act_view = QAction("🖼 查看原图 / 打开文件", self)
-        act_view.triggered.connect(
-            lambda: self.show_original_image(row0_item) if row0_item else None
-        )
+        act_view.triggered.connect(self._show_selected_original)
         menu.addAction(act_view)
 
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def _get_selected_row_info(self):
-        """返回 (batch_results 索引, 文件路径)；排序后仍准确"""
         items = self.table.selectedItems()
         if not items:
             return None
@@ -1814,15 +2176,14 @@ class MainWindow(QMainWindow):
         return idx, img_path
 
     def _confirm_overwrite(self, idx):
-        row_data = self.batch_results[idx][0]
+        row_data = self.batch_results[idx].data
         is_failed = "识别失败" in str(row_data[1])
         if is_failed:
             return True
         result = QMessageBox.question(
             self, "确认重识别",
             "重新识别将覆盖当前行所有内容（包括您的手动修改），是否继续？",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.Yes,
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
         )
         return result == QMessageBox.Yes
 
@@ -1845,7 +2206,7 @@ class MainWindow(QMainWindow):
             return
         failed_indices = [
             idx for idx, r in enumerate(self.batch_results)
-            if r[1] or "识别失败" in str(r[0][1])
+            if r.is_low_conf or "识别失败" in str(r.data[1])
         ]
         if not failed_indices:
             QMessageBox.information(self, "提示", "没有识别失败或低置信度的行")
@@ -1854,13 +2215,12 @@ class MainWindow(QMainWindow):
             self, "批量重试",
             f"将对 {len(failed_indices)} 行重新识别，是否继续？\n\n"
             f"注意：重识别仅更新当前表格，不修改历史台账。",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.Yes,
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
         )
         if result != QMessageBox.Yes:
             return
         for idx in failed_indices:
-            img_path = self.batch_results[idx][4]
+            img_path = self.batch_results[idx].img_path
             self._re_recognize_one(idx, img_path, silent=True)
 
     def _re_recognize_one(self, idx, img_path, silent=False):
@@ -1907,14 +2267,17 @@ class MainWindow(QMainWindow):
 
     def _on_re_recognize_error(self, idx, silent, msg, _index):
         try:
-            img_path = self.batch_results[idx][4]
+            br = self.batch_results[idx]
+            img_path = br.img_path
             display_name = self._display_filename(img_path, is_failed=True)
-            self.batch_results[idx] = (
-                [display_name, "识别失败", "", "", "", "", msg],
-                True,
-                False,
-                False,
-                img_path,
+            self.batch_results[idx] = BatchRow(
+                data=[display_name, "识别失败", "", "", "", "", msg, br.review_status],
+                is_low_conf=True,
+                is_duplicate=False,
+                is_hist_dup=False,
+                img_path=img_path,
+                review_status=br.review_status,
+                db_id=br.db_id,
             )
             self._update_single_row(idx)
         except Exception as e:
@@ -1928,47 +2291,49 @@ class MainWindow(QMainWindow):
                     self.lbl_status.setVisible(False)
 
     def _merge_re_recognize_result(self, idx, raw_result):
-        img_path = self.batch_results[idx][4]
+        br = self.batch_results[idx]
+        img_path = br.img_path
         source = raw_result.get("source", "ocr")
 
         pairs = structure_text(raw_result["data"])
-        row_data = [os.path.basename(img_path)]
 
         if source == "pdf_text":
             is_low_conf = False
         else:
             is_low_conf = raw_result.get("avg_score", 1.0) < 0.85
 
-        row_data[0] = self._display_filename(img_path, is_low_conf=is_low_conf)
+        row_data = self._build_row_data(img_path, pairs, is_low_conf, br.review_status)
 
         pair_dict = dict(pairs)
-        for header in BATCH_HEADERS[1:-1]:
-            row_data.append(pair_dict.get(header, ""))
-        other_items = [f"{k}:{v}" for k, v in pairs if k not in BATCH_HEADERS[1:-1]]
-        row_data.append("; ".join(other_items))
-
         clean_no = pair_dict.get("发票号码/单号", "").replace(" [⚠️长度异常]", "").strip()
 
-        # 历史台账不动：保持首次识别的状态
-        is_hist_dup = self.batch_results[idx][3]
+        is_hist_dup = br.is_hist_dup
 
-        # 批次内查重：与其他行比对（排除自身）
         is_batch_dup = False
         if clean_no and clean_no != "识别失败":
             for i, r in enumerate(self.batch_results):
                 if i == idx:
                     continue
-                other_no = str(r[0][1]).replace(" [⚠️长度异常]", "").strip()
+                other_no = str(r.data[1]).replace(" [⚠️长度异常]", "").strip()
                 if other_no == clean_no:
                     is_batch_dup = True
                     break
 
         is_duplicate = is_batch_dup or is_hist_dup
-        self.batch_results[idx] = (row_data, is_low_conf, is_duplicate, is_hist_dup, img_path)
+        self.batch_results[idx] = BatchRow(
+            data=row_data,
+            is_low_conf=is_low_conf,
+            is_duplicate=is_duplicate,
+            is_hist_dup=is_hist_dup,
+            img_path=img_path,
+            review_status=br.review_status,
+            db_id=br.db_id,
+        )
 
     def _update_single_row(self, idx):
-        """只刷新一行，不重建整表、不重置排序"""
-        row_data, is_low_conf, is_duplicate, is_hist_dup, img_path = self.batch_results[idx]
+        br = self.batch_results[idx]
+        row_data = br.data
+        img_path = br.img_path
 
         target_row = -1
         for r in range(self.table.rowCount()):
@@ -1982,29 +2347,35 @@ class MainWindow(QMainWindow):
 
         self.table.blockSignals(True)
         for j, cell in enumerate(row_data):
-            if BATCH_HEADERS[j] == "金额":
+            header = BATCH_HEADERS[j]
+            if header == "金额":
                 item = SortableTableWidgetItem(str(cell), parse_amount_sort_key(cell))
-            elif BATCH_HEADERS[j] == "开票日期":
+            elif header == "开票日期":
                 item = SortableTableWidgetItem(str(cell), parse_date_sort_key(cell))
             else:
                 item = SortableTableWidgetItem(str(cell), str(cell))
 
-            if is_hist_dup:
+            if br.is_hist_dup:
                 item.setBackground(QBrush(QColor("#FFCCCC")))
                 f = item.font()
                 f.setBold(True)
                 item.setFont(f)
-            elif is_duplicate:
+            elif br.is_duplicate:
                 item.setBackground(QBrush(QColor("#FFF2CC")))
                 f = item.font()
                 f.setBold(True)
                 item.setFont(f)
 
-            if is_low_conf:
+            if br.is_low_conf:
                 item.setForeground(Qt.red)
+
+            if header == "复核状态":
+                self._apply_review_cell_style(item, br.review_status)
 
             if j == 0:
                 item.setData(Qt.UserRole, img_path)
+                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+            if header == "复核状态":
                 item.setFlags(item.flags() & ~Qt.ItemIsEditable)
 
             item.setData(Qt.UserRole + 1, idx)
@@ -2020,11 +2391,8 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
-
-    # 统一 Fusion 风格，避免 Windows 原生主题覆盖 QSS
     app.setStyle("Fusion")
 
-    # 生成干净的小箭头 PNG，替换 QSS 中占位符
     arrow_urls = build_arrow_icons()
     qss = (
         MODERN_QSS
