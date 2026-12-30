@@ -1,5 +1,8 @@
+# structurer.py
 import re
 from html.parser import HTMLParser
+from typing import Dict, List, Optional, Tuple
+
 
 class TableHTMLParser(HTMLParser):
     def __init__(self):
@@ -41,89 +44,259 @@ def validate_format(name, value):
     if not value:
         return value
     val_str = str(value).strip()
-    if name == "发票号码" or name == "发票号码/单号":
-        # 常见：8位(普票/专票)、20位(全电发票)、10或12位(老版发票代码)
+    if name in ("发票号码", "发票号码/单号"):
         if len(val_str) not in [8, 10, 12, 20]:
             return f"{val_str} [⚠️长度异常]"
     elif name == "税号":
-        # 常见：15位(旧)、18位(统一社会信用代码)、20位
         if len(val_str) not in [15, 18, 20]:
             return f"{val_str} [⚠️长度异常]"
     return val_str
 
 
-def structure_text(lines):
-    # 兼容 dict 格式
+# ================= v1.3.2 字段级提取函数 =================
+
+def _score_by_text(lines, target: str) -> float:
+    """从 lines 里找到包含 target 的项并返回其 score（无则 1.0）"""
+    if not target:
+        return 1.0
+    t_str = str(target)
+    for l in lines:
+        if isinstance(l, dict):
+            if t_str in str(l.get("text", "")):
+                try:
+                    return float(l.get("score", 1.0))
+                except Exception:
+                    return 1.0
+    return 1.0
+
+
+def _looks_like_amount(s: str) -> bool:
+    if not s:
+        return False
+    plain = s.replace(",", "").strip()
+    if not plain:
+        return False
+    try:
+        v = float(plain)
+        return 0 <= v < 1e9
+    except ValueError:
+        return False
+
+
+def extract_invoice_no(text: str) -> Optional[str]:
+    m = re.search(r"(?:发票号码|票据号码|No)[.\s:]*([0-9]{8,25})", text, re.IGNORECASE)
+    return m.group(1).strip() if m else None
+
+
+def extract_invoice_code(text: str) -> Optional[str]:
+    m = re.search(r"发票代码[:：]?\s*(\d{10,12})", text)
+    return m.group(1) if m else None
+
+
+def extract_date(text: str) -> Optional[str]:
+    m = re.search(
+        r"(?:开票日期|日期)[\s:]*(\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2})日?",
+        text,
+    )
+    if m:
+        s = m.group(1)
+        if not s.endswith("日") and "年" in s:
+            s += "日"
+        return s
+    return None
+
+
+def extract_amount(text: str) -> Optional[str]:
+    """优先价税合计、次选小写、兜底全文最大金额"""
+    # 1. 价税合计 / 合计金额
+    m = re.search(r"(?:价税合计|合计金额|金额合计)[^\d¥]*¥?\s*([\d,]+(?:\.\d{1,2})?)", text)
+    if m:
+        val = m.group(1).rstrip(".").strip()
+        if _looks_like_amount(val):
+            return val
+    # 2. 小写
+    m = re.search(r"小写[^\d¥]*¥?\s*([\d,]+(?:\.\d{1,2})?)", text)
+    if m:
+        val = m.group(1).rstrip(".").strip()
+        if _looks_like_amount(val):
+            return val
+    # 3. 兜底：全文最大金额
+    cands = re.findall(r"[\d,]+\.\d{2}", text)
+    if cands:
+        try:
+            valid = [c for c in cands if len(c.replace(",", "")) < 12]
+            if valid:
+                return max(valid, key=lambda x: float(x.replace(",", "")))
+        except ValueError:
+            pass
+    return None
+
+
+def extract_tax_no(text: str) -> Optional[str]:
+    m = re.search(r"(?:纳税人识别号|统一社会信用代码|税号)[\s:/]*([0-9A-Z]{15,20})", text)
+    return m.group(1) if m else None
+
+
+def extract_invoice_type(text: str) -> str:
+    """基于全文关键词判定发票类型；从具体到宽泛匹配"""
+    t = text.replace(" ", "")
+
+    if "电子发票" in t and "增值税专用发票" in t:
+        return "电子发票（增值税专用发票）"
+    if "电子发票" in t and "普通发票" in t:
+        return "电子发票（普通发票）"
+    if "增值税专用发票" in t:
+        return "增值税专用发票"
+    if "增值税普通发票" in t:
+        return "增值税普通发票"
+    if "铁路" in t and ("客票" in t or "车票" in t or "电子客票" in t):
+        return "铁路客票"
+    if "航空运输电子客票行程单" in t:
+        return "航空运输电子客票行程单"
+    if ("航空" in t or "民航" in t) and "运输" in t and "电子客票" in t:
+        return "航空运输电子客票行程单"
+    if "出租" in t and "汽车" in t:
+        return "出租汽车发票"
+    if "通用机打发票" in t or "通用发票" in t:
+        return "通用机打发票"
+    return "其他"
+
+
+def _clean_company(s: str) -> str:
+    s = str(s).strip()
+    s = re.split(r"\s+(?:纳税人|统一社会|地址|电话|开户行|税号|销售方)", s)[0]
+    return s[:40].strip()
+
+
+def extract_seller_name(text: str) -> Optional[str]:
+    """销售方名称（优先销售方信息块，其次通用名称+公司后缀）"""
+    m = re.search(r"销售方[^\n]{0,20}?名称[^\n:：]{0,5}[:：]\s*([^\n]{2,40})", text)
+    if m:
+        return _clean_company(m.group(1))
+    m = re.search(r"销方名称[:：]\s*([^\n]{2,40})", text)
+    if m:
+        return _clean_company(m.group(1))
+    m = re.search(
+        r"名称[:：]\s*([^\n]{2,40}?(?:公司|厂|店|中心|事务所|经营部|商城|超市|饭店|酒店|商行|批发部))",
+        text,
+    )
+    if m:
+        return _clean_company(m.group(1))
+    return None
+
+
+def extract_details(text: str) -> List[str]:
+    matches = re.findall(r"(\*[^\n*]+\*[^\n]{1,30})", text)
+    if matches:
+        return list(dict.fromkeys(matches))[:2]
+    return []
+
+
+def extract_amount_consistency(text: str):
+    """返回 (金额不含税, 税额, 价税合计)，用于一致性校验"""
+    amt = tax = total = None
+    m = re.search(r"金额(?!税合计|合计)[^\d¥]*¥?\s*([\d,]+\.\d{2})", text)
+    if m:
+        try:
+            amt = float(m.group(1).replace(",", ""))
+        except ValueError:
+            pass
+    m = re.search(r"税额[^\d¥]*¥?\s*([\d,]+\.\d{2})", text)
+    if m:
+        try:
+            tax = float(m.group(1).replace(",", ""))
+        except ValueError:
+            pass
+    m = re.search(r"价税合计[^\d¥]*¥?\s*([\d,]+\.\d{2})", text)
+    if m:
+        try:
+            total = float(m.group(1).replace(",", ""))
+        except ValueError:
+            pass
+    return amt, tax, total
+
+
+def structure_text_detailed(lines):
+    """v1.3.2 主入口：返回 (pairs, field_scores, flags)"""
+    if not lines:
+        return [], {}, {}
+
     text_lines = [l["text"] if isinstance(l, dict) else l for l in lines]
     full_text = "\n".join(text_lines)
-    
-    # 预处理：统一全角半角标点，移除多余空格，方便正则匹配
-    text = full_text.replace("：", ":").replace("（", "(").replace("）", ")").replace("￥", "¥")
-    
-    pairs = []
-    details = [] # 用于收集明细/商品名称/特殊票据信息
+    text = (
+        full_text.replace("：", ":")
+        .replace("（", "(")
+        .replace("）", ")")
+        .replace("￥", "¥")
+    )
 
-    # 1. 提取发票号码 (支持 8-25 位，允许跨行)
-    m_no = re.search(r"(?:发票号码|票据号码|No)[.\s:]*([0-9]{8,25})", text, re.IGNORECASE)
-    if m_no:
-        pairs.append(("发票号码/单号", validate_format("发票号码/单号", m_no.group(1).strip())))
+    pairs: List[Tuple[str, str]] = []
+    details: List[str] = []
+    field_scores: Dict[str, float] = {}
+    flags: Dict[str, object] = {}
 
-    # 2. 提取开票日期 (允许跨行，兼容年月日)
-    m_date = re.search(r"(?:开票日期|日期)[\s:]*(\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2})日?", text)
-    if m_date:
-        date_str = m_date.group(1)
-        # 如果缺少“日”，自动补齐，方便 Excel 识别
-        if not date_str.endswith("日") and "年" in date_str:
-            date_str += "日"
+    # 1. 发票号码
+    no = extract_invoice_no(text)
+    if no:
+        pairs.append(("发票号码/单号", validate_format("发票号码/单号", no)))
+        field_scores["发票号码/单号"] = _score_by_text(lines, no)
+
+    # 2. 发票代码（专票）
+    code = extract_invoice_code(text)
+    if code:
+        pairs.append(("发票代码", code))
+        field_scores["发票代码"] = _score_by_text(lines, code)
+
+    # 3. 发票类型
+    itype = extract_invoice_type(text)
+    pairs.append(("发票类型", itype))
+    field_scores["发票类型"] = 1.0
+
+    # 4. 开票日期
+    date_str = extract_date(text)
+    if date_str:
         pairs.append(("开票日期", date_str))
+        field_scores["开票日期"] = _score_by_text(lines, date_str[:4])
 
-    # 3. 提取金额 (优先小写，兜底最大数字)
-    m_amount = re.search(r"(?:小写|价税合计)[^\d¥]*¥?\s*([\d,]+\.\d{2})", text)
-    if m_amount:
-        pairs.append(("金额", m_amount.group(1)))
-    else:
-        # 兜底策略：如果没匹配到“小写”，直接抓取全文所有金额格式的数字，取最大的那个（通常就是价税合计）
-        amounts = re.findall(r"([\d,]+\.\d{2})", text)
-        if amounts:
-            try:
-                # 去掉逗号转浮点数比较
-                valid_amounts = [a for a in amounts if len(a) < 12]
-                if valid_amounts:
-                    max_amount = max(valid_amounts, key=lambda x: float(x.replace(",", "")))
-                    pairs.append(("金额", max_amount))
-            except ValueError:
-                pass
+    # 5. 金额
+    amt = extract_amount(text)
+    if amt:
+        pairs.append(("金额", amt))
+        field_scores["金额"] = _score_by_text(lines, amt)
 
-    # 4. 提取税号 (统一社会信用代码)
-    m_tax = re.search(r"(?:纳税人识别号|统一社会信用代码|税号)[\s:/]*([0-9A-Z]{15,20})", text)
-    if m_tax:
-        pairs.append(("税号", validate_format("税号", m_tax.group(1))))
+    # 6. 税号
+    tax_no = extract_tax_no(text)
+    if tax_no:
+        pairs.append(("税号", validate_format("税号", tax_no)))
+        field_scores["税号"] = _score_by_text(lines, tax_no)
 
-    # 5. 【新增】提取发票明细/商品名称 (匹配带 * 的明细行)
-    # 例如：*餐饮服务*餐费、*运输服务*客运服务费
-    detail_matches = re.findall(r"(\*[^\n*]+\*[^\n]{1,30})", text)
-    if detail_matches:
-        # 去重并截取前两个明细，避免太长
-        unique_details = list(dict.fromkeys(detail_matches))
-        details.extend(unique_details[:2])
+    # 7. 销方名称
+    seller = extract_seller_name(text)
+    if seller:
+        pairs.append(("销方名称", seller))
+        field_scores["销方名称"] = _score_by_text(lines, seller[:6])
 
-    # 6. 【新增】特殊版式兼容 (火车票、行程单)
-    # 火车票：车次 (如 G1234, D123)
-    if not m_no:
+    # 8. 明细
+    detail_list = extract_details(text)
+    if detail_list:
+        details.extend(detail_list)
+
+    # 9. 特殊：火车票 / 航空
+    if not no:
         train_no = re.search(r"([GDCZTK]\d{1,4})", text)
         if train_no:
             details.append(f"车次:{train_no.group(1)}")
-        # 火车票：座位 (如 08车12A号)
         seat = re.search(r"(\d+车\d+[A-Z]?号)", text)
         if seat:
             details.append(f"座位:{seat.group(1)}")
-            
-    # 航空行程单：航班号 (如 MU1234)
-    flight_no = re.search(r"(?:航班号|MU|CZ|CA|HU|ZH|MF|3U|SC)\s*[:：]?\s*([A-Z0-9]{2}\d{3,4})", text)
+
+    flight_no = re.search(
+        r"(?:航班号|MU|CZ|CA|HU|ZH|MF|3U|SC)\s*[:：]?\s*([A-Z0-9]{2}\d{3,4})", text
+    )
     if flight_no:
         details.append(f"航班号:{flight_no.group(1)}")
 
-    # 7. 提取常规联系方式 (名片等)
+    # 10. 联系方式
     phone = re.search(r"(?<!\d)(1[3-9]\d{9})(?!\d)", text)
     if phone:
         pairs.append(("手机", phone.group(1)))
@@ -134,11 +307,17 @@ def structure_text(lines):
     if email:
         pairs.append(("邮箱", email.group(0)))
 
-    # 组装明细结果
+    # 11. 金额一致性校验
+    a, t, total = extract_amount_consistency(text)
+    if a is not None and t is not None and total is not None:
+        if abs(a + t - total) > 0.02:
+            details.append("金额校验不一致")
+            flags["amount_suspicious"] = True
+
     if details:
         pairs.append(("明细/备注", " | ".join(details)))
 
-    # 8. 如果什么都没识别到，兜底展示文本
+    # 12. 兜底
     if not pairs:
         candidates = [
             l.strip() for l in text_lines[:6]
@@ -152,4 +331,10 @@ def structure_text(lines):
     if not pairs:
         pairs = [("识别文本", l) for l in text_lines if l.strip()]
 
+    return pairs, field_scores, flags
+
+
+def structure_text(lines):
+    """向后兼容的签名：返回 list of (key, value)"""
+    pairs, _, _ = structure_text_detailed(lines)
     return pairs

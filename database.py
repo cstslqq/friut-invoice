@@ -1,5 +1,6 @@
 # database.py
 import os
+import json
 import sqlite3
 import shutil
 import threading
@@ -12,6 +13,14 @@ _db_lock = threading.Lock()
 _conn = None
 
 REVIEW_STATUSES = ("未复核", "已复核", "存疑")
+
+# 允许通过 update_invoice_field 更新的字段白名单
+_UPDATEABLE_FIELDS = {
+    "invoice_no", "invoice_date", "amount", "amount_str", "tax_no",
+    "details", "invoice_type", "invoice_code", "seller_name",
+    "category", "review_status", "is_low_conf", "amount_suspicious",
+    "field_scores",
+}
 
 
 def get_db_path() -> Path:
@@ -51,7 +60,7 @@ def get_conn():
 
 
 def init_db(skip_cleanup: bool = False):
-    """初始化表结构与索引，并执行自动清理；幂等迁移 review_status 列"""
+    """初始化表结构与索引，并执行自动清理；幂等迁移 v1.3.1/v1.3.2 新列"""
     global _conn
     try:
         with _db_lock:
@@ -76,13 +85,22 @@ def init_db(skip_cleanup: bool = False):
             conn.execute("CREATE INDEX IF NOT EXISTS idx_invoices_no ON invoices(invoice_no)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_invoices_time ON invoices(recognized_at)")
 
-            # ===== v1.3.1 迁移：兼容旧库，新增复核状态列 =====
+            # ===== v1.3.1 + v1.3.2 幂等迁移 =====
             cols = [row[1] for row in conn.execute("PRAGMA table_info(invoices)").fetchall()]
+            migrations = [
+                ("review_status",     "TEXT DEFAULT '未复核'"),
+                ("invoice_type",      "TEXT DEFAULT ''"),
+                ("invoice_code",      "TEXT DEFAULT ''"),
+                ("seller_name",       "TEXT DEFAULT ''"),
+                ("category",          "TEXT DEFAULT ''"),
+                ("field_scores",      "TEXT DEFAULT ''"),
+                ("amount_suspicious", "INTEGER DEFAULT 0"),
+            ]
+            for col, ddl in migrations:
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE invoices ADD COLUMN {col} {ddl}")
+
             if "review_status" not in cols:
-                conn.execute(
-                    "ALTER TABLE invoices ADD COLUMN review_status TEXT DEFAULT '未复核'"
-                )
-                # 老数据一律视为未复核
                 conn.execute(
                     "UPDATE invoices SET review_status = '未复核' WHERE review_status IS NULL"
                 )
@@ -121,6 +139,17 @@ def exists_invoice(invoice_no: str) -> bool:
         return cur.fetchone() is not None
 
 
+def load_existing_invoice_nos() -> set:
+    """v1.3.2 P5：批量识别前预加载已有发票号集合"""
+    with _db_lock:
+        conn = get_conn()
+        cur = conn.execute(
+            "SELECT DISTINCT invoice_no FROM invoices "
+            "WHERE invoice_no IS NOT NULL AND invoice_no != ''"
+        )
+        return {row[0] for row in cur.fetchall()}
+
+
 def insert_invoice(
     invoice_no: str,
     invoice_date: str,
@@ -131,8 +160,13 @@ def insert_invoice(
     image_path: str,
     is_low_conf: bool = False,
     review_status: str = "未复核",
+    invoice_type: str = "",
+    invoice_code: str = "",
+    seller_name: str = "",
+    category: str = "",
+    field_scores_json: str = "",
+    amount_suspicious: int = 0,
 ):
-    """写入一条识别记录，返回自增主键 id（用于回写复核状态）"""
     clean_no = str(invoice_no).replace(" [⚠️长度异常]", "").strip()
     amount_val = _to_float(amount_str)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -142,8 +176,10 @@ def insert_invoice(
             """
             INSERT INTO invoices
             (invoice_no, invoice_date, amount, amount_str, tax_no, details,
-             filename, image_path, recognized_at, is_low_conf, review_status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             filename, image_path, recognized_at, is_low_conf, review_status,
+             invoice_type, invoice_code, seller_name, category,
+             field_scores, amount_suspicious)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 clean_no,
@@ -157,26 +193,88 @@ def insert_invoice(
                 now_str,
                 1 if is_low_conf else 0,
                 review_status if review_status in REVIEW_STATUSES else "未复核",
+                invoice_type,
+                invoice_code,
+                seller_name,
+                category,
+                field_scores_json,
+                int(amount_suspicious),
             ),
         )
         conn.commit()
         return cur.lastrowid
 
 
-def update_review_status(invoice_id, status: str) -> bool:
-    """按主键更新单条记录的复核状态"""
-    if status not in REVIEW_STATUSES:
+def insert_invoices_batch(items) -> list:
+    """v1.3.2 P4（备用）：items 为 dict 列表，批量插入返回 id 列表"""
+    if not items:
+        return []
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with _db_lock:
+        conn = get_conn()
+        ids = []
+        try:
+            conn.execute("BEGIN")
+            for item in items:
+                clean_no = str(item.get("invoice_no", "")).replace(" [⚠️长度异常]", "").strip()
+                amount_str = item.get("amount_str", "")
+                cur = conn.execute(
+                    """
+                    INSERT INTO invoices
+                    (invoice_no, invoice_date, amount, amount_str, tax_no, details,
+                     filename, image_path, recognized_at, is_low_conf, review_status,
+                     invoice_type, invoice_code, seller_name, category,
+                     field_scores, amount_suspicious)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_no,
+                        item.get("invoice_date", ""),
+                        _to_float(amount_str),
+                        str(amount_str),
+                        item.get("tax_no", ""),
+                        item.get("details", ""),
+                        item.get("filename", ""),
+                        item.get("image_path", ""),
+                        now_str,
+                        1 if item.get("is_low_conf") else 0,
+                        item.get("review_status", "未复核"),
+                        item.get("invoice_type", ""),
+                        item.get("invoice_code", ""),
+                        item.get("seller_name", ""),
+                        item.get("category", ""),
+                        item.get("field_scores_json", ""),
+                        int(item.get("amount_suspicious", 0)),
+                    ),
+                )
+                ids.append(cur.lastrowid)
+            conn.commit()
+            return ids
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def update_invoice_field(invoice_id, field: str, value) -> bool:
+    """v1.3.2：按字段名更新一条记录的单个字段（白名单校验）"""
+    if field not in _UPDATEABLE_FIELDS:
         return False
     if invoice_id is None:
         return False
     with _db_lock:
         conn = get_conn()
         cur = conn.execute(
-            "UPDATE invoices SET review_status = ? WHERE id = ?",
-            (status, invoice_id),
+            f"UPDATE invoices SET {field} = ? WHERE id = ?",
+            (value, invoice_id),
         )
         conn.commit()
         return cur.rowcount > 0
+
+
+def update_review_status(invoice_id, status: str) -> bool:
+    if status not in REVIEW_STATUSES:
+        return False
+    return update_invoice_field(invoice_id, "review_status", status)
 
 
 def search_records(
@@ -264,30 +362,22 @@ def get_count() -> int:
         return row[0] if row else 0
 
 
-# ===================== v1.3.1 备份 / 恢复 =====================
+# ===================== 备份 / 恢复 =====================
 def backup_database(dst_path: str) -> Path:
-    """
-    将当前数据库安全复制到指定路径（导出备份）。
-    - 先 TRUNCATE WAL，确保所有事务已落盘到主 .db 文件
-    - 若目标文件已存在会被覆盖
-    """
     dst = Path(dst_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
-
     with _db_lock:
         conn = get_conn()
         try:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         except Exception:
             pass
-
     src = get_db_path()
     shutil.copy2(str(src), str(dst))
     return dst
 
 
 def _validate_sqlite_file(path: Path) -> None:
-    """轻量校验：能打开且能读到 sqlite_master"""
     try:
         test = sqlite3.connect(str(path))
         try:
@@ -299,22 +389,13 @@ def _validate_sqlite_file(path: Path) -> None:
 
 
 def restore_database(src_path: str) -> None:
-    """
-    从备份文件恢复数据库：
-    - 关闭当前连接
-    - 删除现有 .db 及 WAL 文件
-    - 复制备份到目标位置
-    - 重新初始化（不执行自动清理，完整保留备份内容）
-    """
     global _conn
     src = Path(src_path)
     if not src.exists():
         raise FileNotFoundError(f"备份文件不存在：{src_path}")
-
     _validate_sqlite_file(src)
 
     dst_path = get_db_path()
-
     with _db_lock:
         if _conn is not None:
             try:
@@ -322,8 +403,6 @@ def restore_database(src_path: str) -> None:
             except Exception:
                 pass
             _conn = None
-
-        # 清理旧的 .db + WAL + SHM + journal
         for suffix in ("", "-wal", "-shm", "-journal"):
             p = Path(str(dst_path) + suffix)
             if p.exists():
@@ -331,8 +410,5 @@ def restore_database(src_path: str) -> None:
                     p.unlink()
                 except Exception:
                     pass
-
         shutil.copy2(str(src), str(dst_path))
-
-    # 锁外重新初始化（skip_cleanup=True，保留备份中的全部记录）
     init_db(skip_cleanup=True)
