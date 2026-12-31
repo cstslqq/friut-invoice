@@ -7,12 +7,16 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write          # 必须，否则 softprops/action-gh-release 会上传失败
+  contents: write
 
 jobs:
   build-windows:
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      PYTHONLEGACYWINDOWSSTDIO: "0"
 
     steps:
       - name: Checkout
@@ -25,45 +29,90 @@ jobs:
           cache: pip
 
       - name: Install dependencies
+        shell: pwsh
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pyinstaller
-
-      - name: Build with PyInstaller
-        env:
-          PYTHONUTF8: "1"       # 避免 Windows 下中文路径/日志编码问题
-          PYTHONIOENCODING: "utf-8"
-        run: |
-          pyinstaller --clean --noconfirm build.spec
-
-      - name: Post-build cleanup
-        shell: pwsh
-        run: |
-          if (Test-Path post_build.py) {
-            python post_build.py
-          } else {
-            Write-Host "post_build.py not found, skipping cleanup"
+          python -m PyInstaller --version
+          if ($LASTEXITCODE -ne 0) {
+            pip install "pyinstaller==6.3.0"
+            python -m PyInstaller --version
           }
 
-      - name: Read version from version.json
+      - name: Build with PyInstaller
+        shell: pwsh
+        run: |
+          python -m PyInstaller --clean --noconfirm build.spec
+
+      - name: Inline cleanup (translations / opengl32sw.dll)
+        shell: pwsh
+        run: |
+          $dist = Join-Path $PWD "dist\FruitInvoice"
+          if (-not (Test-Path $dist)) { throw "dist\FruitInvoice not found" }
+          $exe = Join-Path $dist "FruitInvoice.exe"
+          if (-not (Test-Path $exe)) { throw "FruitInvoice.exe not found" }
+
+          $internal = Join-Path $dist "_internal"
+          $before = (Get-ChildItem $dist -Recurse -File | Measure-Object -Property Length -Sum).Sum
+
+          if (Test-Path $internal) {
+            # 删除 PySide6 非中文翻译
+            Get-ChildItem -Path $internal -Recurse -Directory -Filter "translations" -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match "PySide6" } |
+              ForEach-Object {
+                Get-ChildItem -Path $_.FullName -File -ErrorAction SilentlyContinue |
+                  Where-Object { $_.Name -notin @("qt_zh_CN.qm", "qtbase_zh_CN.qm") } |
+                  ForEach-Object {
+                    Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+                  }
+              }
+
+            # 删除 opengl32sw.dll
+            Get-ChildItem -Path $internal -Recurse -File -Filter "opengl32sw.dll" -ErrorAction SilentlyContinue |
+              ForEach-Object {
+                Write-Host ("[DEL] " + $_.FullName)
+                Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+              }
+          }
+
+          $after = (Get-ChildItem $dist -Recurse -File | Measure-Object -Property Length -Sum).Sum
+          Write-Host ("[CLEAN] {0:N2} MB -> {1:N2} MB" -f ($before/1MB), ($after/1MB))
+
+      - name: Read and verify version
         id: version
         shell: pwsh
         run: |
-          $v = (Get-Content version.json -Raw | ConvertFrom-Json).version
+          if (-not (Test-Path "version.json")) { throw "version.json not found" }
+          $v = (Get-Content "version.json" -Raw -Encoding UTF8 | ConvertFrom-Json).version
+          if (-not $v) { throw "version.json missing version" }
+
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $tagVer = $env:GITHUB_REF -replace "^refs/tags/v", ""
+            if ($tagVer -ne $v) {
+              throw "Tag version ($tagVer) != version.json ($v)"
+            }
+          }
+
           Write-Output "VERSION=$v" >> $env:GITHUB_OUTPUT
           Write-Output "TAG=v$v" >> $env:GITHUB_OUTPUT
+          Write-Host "Version: $v"
 
-      - name: Create ZIP and SHA256
+      - name: Create green ZIP and SHA256
         shell: pwsh
         run: |
           $ver = "${{ steps.version.outputs.VERSION }}"
           $zipName = "FruitInvoice-v$ver-win64.zip"
-          Compress-Archive -Path "dist\FruitInvoice" -DestinationPath $zipName -Force
+          if (Test-Path $zipName) { Remove-Item $zipName -Force }
+
+          # 压缩 dist\FruitInvoice 文件夹，解压后得到 FruitInvoice/ 绿色目录
+          Compress-Archive -Path "dist\FruitInvoice" -DestinationPath $zipName -CompressionLevel Optimal -Force
+
           $hash = (Get-FileHash $zipName -Algorithm SHA256).Hash
           "$hash  $zipName" | Out-File "FruitInvoice-v$ver-win64.sha256" -Encoding utf8
-          Write-Host "ZIP: $zipName"
-          Write-Host "SHA256: $hash"
+
+          $size = (Get-Item $zipName).Length / 1MB
+          Write-Host ("[ZIP] {0} ({1:N2} MB)" -f $zipName, $size)
+          Write-Host ("[SHA256] {0}" -f $hash)
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -72,7 +121,7 @@ jobs:
           path: |
             FruitInvoice-v*.zip
             FruitInvoice-v*.sha256
-          if-no-files-found: error   # 没有产物时直接报错，避免“假成功”
+          if-no-files-found: error
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
