@@ -1,0 +1,86 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write          # 必须，否则 softprops/action-gh-release 会上传失败
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build with PyInstaller
+        env:
+          PYTHONUTF8: "1"       # 避免 Windows 下中文路径/日志编码问题
+          PYTHONIOENCODING: "utf-8"
+        run: |
+          pyinstaller --clean --noconfirm build.spec
+
+      - name: Post-build cleanup
+        shell: pwsh
+        run: |
+          if (Test-Path post_build.py) {
+            python post_build.py
+          } else {
+            Write-Host "post_build.py not found, skipping cleanup"
+          }
+
+      - name: Read version from version.json
+        id: version
+        shell: pwsh
+        run: |
+          $v = (Get-Content version.json -Raw | ConvertFrom-Json).version
+          Write-Output "VERSION=$v" >> $env:GITHUB_OUTPUT
+          Write-Output "TAG=v$v" >> $env:GITHUB_OUTPUT
+
+      - name: Create ZIP and SHA256
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.VERSION }}"
+          $zipName = "FruitInvoice-v$ver-win64.zip"
+          Compress-Archive -Path "dist\FruitInvoice" -DestinationPath $zipName -Force
+          $hash = (Get-FileHash $zipName -Algorithm SHA256).Hash
+          "$hash  $zipName" | Out-File "FruitInvoice-v$ver-win64.sha256" -Encoding utf8
+          Write-Host "ZIP: $zipName"
+          Write-Host "SHA256: $hash"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FruitInvoice-win64
+          path: |
+            FruitInvoice-v*.zip
+            FruitInvoice-v*.sha256
+          if-no-files-found: error   # 没有产物时直接报错，避免“假成功”
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            FruitInvoice-v*.zip
+            FruitInvoice-v*.sha256
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
